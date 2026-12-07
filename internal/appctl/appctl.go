@@ -4,7 +4,6 @@
 package appctl
 
 import (
-	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
@@ -113,31 +112,6 @@ func start(run CommandRunner, launch Launcher, h *Handle) error {
 	}
 }
 
-// CodedError lets a stub CommandRunner report a process exit code in tests
-// without spawning a real process. Production code only ever produces a
-// real *exec.ExitError, which exitCode also understands.
-type CodedError struct{ Code int }
-
-func (e *CodedError) Error() string { return fmt.Sprintf("exit status %d", e.Code) }
-
-// exitCode returns the process exit code from a CommandRunner error, and
-// whether one could be determined at all (it can't for errors that never
-// got as far as running the command, e.g. "binary not found").
-func exitCode(err error) (int, bool) {
-	if err == nil {
-		return 0, true
-	}
-	var coded *CodedError
-	if errors.As(err, &coded) {
-		return coded.Code, true
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode(), true
-	}
-	return 0, false
-}
-
 // waitForExit polls isGone (which should return true once the process is
 // no longer found) up to maxPolls times, sleeping pollInterval between
 // attempts. Returns true if the process exited within the window.
@@ -157,11 +131,11 @@ func waitForExit(sleep func(time.Duration), isGone func() (bool, error)) bool {
 // --- darwin ---
 
 func stopDarwin(run CommandRunner, sleep func(time.Duration), name string) (*Handle, error) {
-	running, err := pgrepRunning(run, name)
+	pids, err := livePIDs(run, name)
 	if err != nil {
 		return nil, err
 	}
-	if !running {
+	if len(pids) == 0 {
 		return &Handle{running: false}, nil
 	}
 
@@ -170,16 +144,16 @@ func stopDarwin(run CommandRunner, sleep func(time.Duration), name string) (*Han
 	_, _ = run("osascript", "-e", fmt.Sprintf(`tell application "%s" to quit`, name))
 
 	exited := waitForExit(sleep, func() (bool, error) {
-		r, err := pgrepRunning(run, name)
-		return !r, err
+		p, err := livePIDs(run, name)
+		return len(p) == 0, err
 	})
 	if !exited {
 		_, _ = run("pkill", "-9", "-x", name)
-		stillRunning, err := pgrepRunning(run, name)
+		remaining, err := livePIDs(run, name)
 		if err != nil {
 			return nil, err
 		}
-		if stillRunning {
+		if len(remaining) > 0 {
 			return nil, fmt.Errorf("%s is still running after a force-kill attempt", name)
 		}
 	}
@@ -192,20 +166,30 @@ func startDarwin(run CommandRunner, h *Handle) error {
 	return err
 }
 
-func pgrepRunning(run CommandRunner, name string) (bool, error) {
-	_, err := run("pgrep", "-x", name)
-	code, determined := exitCode(err)
-	if !determined {
-		return false, fmt.Errorf("checking for running %s: %w", name, err)
+// livePIDs returns the PIDs of every process exactly named name, excluding
+// zombies. A zombie (state Z) keeps matching by name forever - until its
+// parent reaps it, which some Electron builds never get around to for
+// short-lived helper processes - even though it's already dead and can't
+// be signaled or relaunched. Without this filter, one stray zombie makes
+// Stop wrongly conclude Desktop never exited even after a successful kill.
+func livePIDs(run CommandRunner, name string) ([]string, error) {
+	out, err := run("ps", "-eo", "pid,stat,comm")
+	if err != nil {
+		return nil, fmt.Errorf("checking for running %s: %w", name, err)
 	}
-	switch code {
-	case 0:
-		return true, nil
-	case 1:
-		return false, nil
-	default:
-		return false, fmt.Errorf("checking for running %s: pgrep exited %d", name, code)
+	var pids []string
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		pid, stat, comm := fields[0], fields[1], fields[2]
+		if comm != name || strings.ContainsRune(stat, 'Z') {
+			continue
+		}
+		pids = append(pids, pid)
 	}
+	return pids, nil
 }
 
 // --- windows ---
@@ -265,28 +249,28 @@ func windowsProcessPath(run CommandRunner, name string) (string, error) {
 // --- linux ---
 
 func stopLinux(run CommandRunner, sleep func(time.Duration), name string) (*Handle, error) {
-	pid, err := pgrepPID(run, name)
+	pids, err := livePIDs(run, name)
 	if err != nil {
 		return nil, err
 	}
-	if pid == "" {
+	if len(pids) == 0 {
 		return &Handle{running: false}, nil
 	}
-	exePath := readlinkExe(run, pid)
+	exePath := readlinkExe(run, pids[0])
 
 	_, _ = run("pkill", "-TERM", "-x", name)
 
 	exited := waitForExit(sleep, func() (bool, error) {
-		p, err := pgrepPID(run, name)
-		return p == "", err
+		p, err := livePIDs(run, name)
+		return len(p) == 0, err
 	})
 	if !exited {
 		_, _ = run("pkill", "-9", "-x", name)
-		stillPID, err := pgrepPID(run, name)
+		remaining, err := livePIDs(run, name)
 		if err != nil {
 			return nil, err
 		}
-		if stillPID != "" {
+		if len(remaining) > 0 {
 			return nil, fmt.Errorf("%s is still running after a force-kill attempt", name)
 		}
 	}
@@ -299,28 +283,6 @@ func startLinux(launch Launcher, h *Handle) error {
 		return fmt.Errorf("no executable path captured for %s, cannot relaunch", h.processName)
 	}
 	return launch(h.exePath)
-}
-
-// pgrepPID returns the first PID of a process exactly named name, or "" if
-// none is running.
-func pgrepPID(run CommandRunner, name string) (string, error) {
-	out, err := run("pgrep", "-x", name)
-	code, determined := exitCode(err)
-	if !determined {
-		return "", fmt.Errorf("checking for running %s: %w", name, err)
-	}
-	switch code {
-	case 0:
-		lines := strings.Fields(strings.TrimSpace(string(out)))
-		if len(lines) == 0 {
-			return "", nil
-		}
-		return lines[0], nil
-	case 1:
-		return "", nil
-	default:
-		return "", fmt.Errorf("checking for running %s: pgrep exited %d", name, code)
-	}
 }
 
 // readlinkExe best-effort resolves /proc/<pid>/exe. A failure here (e.g.
