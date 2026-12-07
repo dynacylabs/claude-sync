@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tawanorg/claude-sync/internal/storage"
 )
@@ -94,6 +95,72 @@ func TestNew(t *testing.T) {
 				t.Error("New() returned nil client without error")
 			}
 		})
+	}
+}
+
+// New must wire up a DialTLSContext that serializes handshakes - raising
+// MaxIdleConnsPerHost alone only prevents re-handshaking once connections
+// exist in the pool, not the cold-start burst when a fresh client has none
+// yet.
+func TestNew_SerializesTLSHandshakes(t *testing.T) {
+	client, err := New(&storage.StorageConfig{
+		WebDAVURL:      "https://cloud.example.com/dav/",
+		WebDAVUsername: "user",
+		WebDAVPassword: "pass",
+	})
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	c, ok := client.(*Client)
+	if !ok {
+		t.Fatalf("New() returned %T, want *Client", client)
+	}
+	transport, ok := c.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport is %T, want *http.Transport", c.httpClient.Transport)
+	}
+	if transport.DialTLSContext == nil {
+		t.Error("expected DialTLSContext to be set so handshakes are serialized")
+	}
+}
+
+// Verifies serializeTLSHandshakes actually serializes: with the shared
+// handshake mutex already held (simulating a handshake in flight), a
+// second dial must block on it instead of racing its own handshake
+// concurrently, and must proceed once the mutex is released.
+func TestSerializeTLSHandshakes_BlocksOnConcurrentHandshake(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	tlsConfig := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	tlsConfig.ServerName = "" // exercise serializeTLSHandshakes' own ServerName-from-addr fallback
+	dial := serializeTLSHandshakes(nil, tlsConfig)
+	addr := strings.TrimPrefix(server.URL, "https://")
+
+	tlsHandshakeMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := dial(context.Background(), "tcp", addr)
+		if err == nil {
+			_ = conn.Close()
+		}
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("dial completed while the handshake mutex was already held - handshakes are not serialized")
+	case <-time.After(150 * time.Millisecond):
+		// Still blocked on the mutex, as expected.
+	}
+
+	tlsHandshakeMu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dial never completed after the handshake mutex was released")
 	}
 }
 

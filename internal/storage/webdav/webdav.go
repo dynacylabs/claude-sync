@@ -3,8 +3,10 @@ package webdav
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"path"
 	"strings"
@@ -69,9 +71,16 @@ func New(cfg *storage.StorageConfig) (storage.Storage, error) {
 	// latency, a burst of simultaneous new handshakes against the same
 	// certificate chain has been observed to trip a data race in
 	// crypto/x509's concurrent policy validation (fatal error: concurrent
-	// map writes). Keeping enough idle connections around for the whole
-	// worker pool means steady-state traffic reuses connections instead of
-	// re-handshaking, which avoids that race in practice.
+	// map writes — a process crash, not a recoverable panic). Keeping enough
+	// idle connections around for the whole worker pool means steady-state
+	// traffic reuses connections instead of re-handshaking, which avoids
+	// that race once the pool is warm — but raising MaxIdleConnsPerHost only
+	// helps after connections exist; it does nothing for the cold-start
+	// burst itself, when a fresh client has no idle connections yet and the
+	// worker pool's first round of requests can still dial and handshake
+	// concurrently. serializeTLSHandshakes below closes that gap by
+	// ensuring no two handshakes to this host ever run at the same time,
+	// regardless of how many connections are being established at once.
 	transport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		// http.DefaultTransport has been replaced with a non-*http.Transport
@@ -82,6 +91,7 @@ func New(cfg *storage.StorageConfig) (storage.Storage, error) {
 		transport = transport.Clone()
 	}
 	transport.MaxIdleConnsPerHost = 32
+	transport.DialTLSContext = serializeTLSHandshakes(transport.DialContext, transport.TLSClientConfig)
 
 	return &Client{
 		baseURL:     baseURL,
@@ -91,6 +101,57 @@ func New(cfg *storage.StorageConfig) (storage.Storage, error) {
 		httpClient:  &http.Client{Timeout: requestTimeout, Transport: transport},
 		createdDirs: make(map[string]bool),
 	}, nil
+}
+
+// tlsHandshakeMu serializes every TLS handshake dialed via
+// serializeTLSHandshakes, process-wide. It isn't per-Client/per-host on
+// purpose: the race it guards against lives in crypto/x509's shared,
+// process-global certificate-validation cache, not in anything scoped to
+// one host, so serializing per-Client wouldn't help if more than one
+// WebDAV Client (or any other code sharing that cache) dials concurrently.
+var tlsHandshakeMu sync.Mutex
+
+// serializeTLSHandshakes wraps dialContext (the transport's plain TCP
+// dialer) into a DialTLSContext that performs the TLS handshake itself,
+// serialized across every call. Raising MaxIdleConnsPerHost only prevents
+// re-handshaking once connections exist in the pool; it does nothing for
+// the cold-start burst, when a fresh client has no idle connections yet
+// and the worker pool's first round of requests would otherwise dial and
+// handshake concurrently — which has been observed to trip a data race in
+// crypto/x509's concurrent policy validation the first time a certificate
+// chain is validated (fatal error: concurrent map writes, a process crash).
+// Once a connection is established here it's pooled and reused by the
+// transport like any other, so only this first handshake per connection —
+// never the request/response traffic on it — pays the serialization cost.
+func serializeTLSHandshakes(dialContext func(ctx context.Context, network, addr string) (net.Conn, error), tlsConfig *tls.Config) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dialContext == nil {
+		dialContext = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	if tlsConfig == nil {
+		tlsConfig = &tls.Config{}
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		rawConn, err := dialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+
+		cfg := tlsConfig.Clone()
+		if cfg.ServerName == "" {
+			if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+				cfg.ServerName = host
+			}
+		}
+		tlsConn := tls.Client(rawConn, cfg)
+
+		tlsHandshakeMu.Lock()
+		defer tlsHandshakeMu.Unlock()
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = rawConn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
 }
 
 // isLocalhost checks if a URL points to localhost (safe for HTTP)
