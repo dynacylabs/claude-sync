@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+// psLine formats one row the way `ps -eo pid,stat,comm` would.
+func psLine(pid, stat, comm string) string {
+	return fmt.Sprintf("%s %s %s", pid, stat, comm)
+}
+
 type call struct {
 	name string
 	args []string
@@ -67,25 +72,11 @@ func withSinglePoll(t *testing.T) {
 	t.Cleanup(func() { maxPolls = old })
 }
 
-// --- exitCode ---
-
-func TestExitCode(t *testing.T) {
-	if code, ok := exitCode(nil); !ok || code != 0 {
-		t.Fatalf("nil error: got (%d, %v), want (0, true)", code, ok)
-	}
-	if code, ok := exitCode(&CodedError{Code: 1}); !ok || code != 1 {
-		t.Fatalf("CodedError{1}: got (%d, %v), want (1, true)", code, ok)
-	}
-	if _, ok := exitCode(fmt.Errorf("exec: \"pgrep\": executable file not found in $PATH")); ok {
-		t.Fatalf("plain error should be undetermined, got ok=true")
-	}
-}
-
 // --- darwin ---
 
 func TestStopDarwin_NotRunning(t *testing.T) {
 	f := newFakeRunner()
-	f.queue("pgrep", nil, &CodedError{Code: 1})
+	f.queue("ps", []byte(""), nil)
 
 	h, err := stopDarwin(f.run, noSleep, "Claude")
 	if err != nil {
@@ -101,9 +92,9 @@ func TestStopDarwin_NotRunning(t *testing.T) {
 
 func TestStopDarwin_GracefulQuitSucceeds(t *testing.T) {
 	f := newFakeRunner()
-	f.queue("pgrep", []byte("123\n"), nil)      // initial check: running
-	f.queue("osascript", nil, nil)              // quit
-	f.queue("pgrep", nil, &CodedError{Code: 1}) // poll: exited
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // initial check: running
+	f.queue("osascript", nil, nil)                            // quit
+	f.queue("ps", []byte(""), nil)                            // poll: exited
 
 	h, err := stopDarwin(f.run, noSleep, "Claude")
 	if err != nil {
@@ -120,11 +111,11 @@ func TestStopDarwin_GracefulQuitSucceeds(t *testing.T) {
 func TestStopDarwin_ForceKillNeeded(t *testing.T) {
 	withSinglePoll(t)
 	f := newFakeRunner()
-	f.queue("pgrep", []byte("123\n"), nil)      // initial check: running
-	f.queue("osascript", nil, nil)              // quit (ignored by app)
-	f.queue("pgrep", []byte("123\n"), nil)      // poll: still running -> grace period expires
-	f.queue("pkill", nil, nil)                  // force kill
-	f.queue("pgrep", nil, &CodedError{Code: 1}) // verify: gone
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // initial check: running
+	f.queue("osascript", nil, nil)                            // quit (ignored by app)
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // poll: still running -> grace period expires
+	f.queue("pkill", nil, nil)                                // force kill
+	f.queue("ps", []byte(""), nil)                            // verify: gone
 
 	h, err := stopDarwin(f.run, noSleep, "Claude")
 	if err != nil {
@@ -141,11 +132,11 @@ func TestStopDarwin_ForceKillNeeded(t *testing.T) {
 func TestStopDarwin_StillRunningAfterForceKill(t *testing.T) {
 	withSinglePoll(t)
 	f := newFakeRunner()
-	f.queue("pgrep", []byte("123\n"), nil) // initial: running
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // initial: running
 	f.queue("osascript", nil, nil)
-	f.queue("pgrep", []byte("123\n"), nil) // poll: still running
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // poll: still running
 	f.queue("pkill", nil, nil)
-	f.queue("pgrep", []byte("123\n"), nil) // verify: still running
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // verify: still running
 
 	_, err := stopDarwin(f.run, noSleep, "Claude")
 	if err == nil {
@@ -153,13 +144,38 @@ func TestStopDarwin_StillRunningAfterForceKill(t *testing.T) {
 	}
 }
 
-func TestStopDarwin_PgrepRealErrorPropagates(t *testing.T) {
+func TestStopDarwin_PsErrorPropagates(t *testing.T) {
 	f := newFakeRunner()
-	f.queue("pgrep", nil, &CodedError{Code: 2}) // fatal pgrep error, not "not found"
+	f.queue("ps", nil, fmt.Errorf("ps: command not found"))
 
 	_, err := stopDarwin(f.run, noSleep, "Claude")
 	if err == nil {
-		t.Fatalf("expected an error to propagate for a non-1 pgrep exit code")
+		t.Fatalf("expected an error to propagate when ps itself fails")
+	}
+}
+
+// TestStopDarwin_IgnoresZombiesAfterForceKill reproduces the real bug found
+// testing on jumpbox: a zombie (state Z) keeps matching by name forever
+// since nothing reaps it, so after the live process is genuinely
+// force-killed, a naive name match still finds the zombie and wrongly
+// reports Desktop as still running.
+func TestStopDarwin_IgnoresZombiesAfterForceKill(t *testing.T) {
+	withSinglePoll(t)
+	f := newFakeRunner()
+	live := psLine("1", "Sl", "Claude")
+	zombie := psLine("2", "Z", "Claude")
+	f.queue("ps", []byte(live+"\n"+zombie), nil) // initial: live + a stray zombie
+	f.queue("osascript", nil, nil)
+	f.queue("ps", []byte(live+"\n"+zombie), nil) // poll: live one hasn't exited yet
+	f.queue("pkill", nil, nil)                   // force kill
+	f.queue("ps", []byte(zombie), nil)           // verify: live one is gone, zombie lingers forever
+
+	h, err := stopDarwin(f.run, noSleep, "Claude")
+	if err != nil {
+		t.Fatalf("unexpected error: a lingering zombie should not count as still running: %v", err)
+	}
+	if !h.running {
+		t.Fatalf("expected running=true")
 	}
 }
 
@@ -267,7 +283,7 @@ func TestStartWindows(t *testing.T) {
 
 func TestStopLinux_NotRunning(t *testing.T) {
 	f := newFakeRunner()
-	f.queue("pgrep", nil, &CodedError{Code: 1})
+	f.queue("ps", []byte(""), nil)
 
 	h, err := stopLinux(f.run, noSleep, "claude-desktop")
 	if err != nil {
@@ -283,10 +299,10 @@ func TestStopLinux_NotRunning(t *testing.T) {
 
 func TestStopLinux_GracefulQuitSucceeds(t *testing.T) {
 	f := newFakeRunner()
-	f.queue("pgrep", []byte("456\n"), nil) // initial
+	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil) // initial
 	f.queue("readlink", []byte("/usr/bin/claude-desktop\n"), nil)
-	f.queue("pkill", nil, nil)                  // SIGTERM
-	f.queue("pgrep", nil, &CodedError{Code: 1}) // poll: exited
+	f.queue("pkill", nil, nil)     // SIGTERM
+	f.queue("ps", []byte(""), nil) // poll: exited
 
 	h, err := stopLinux(f.run, noSleep, "claude-desktop")
 	if err != nil {
@@ -303,12 +319,12 @@ func TestStopLinux_GracefulQuitSucceeds(t *testing.T) {
 func TestStopLinux_ForceKillNeeded(t *testing.T) {
 	withSinglePoll(t)
 	f := newFakeRunner()
-	f.queue("pgrep", []byte("456\n"), nil)
+	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil)
 	f.queue("readlink", []byte("/usr/bin/claude-desktop\n"), nil)
-	f.queue("pkill", nil, nil)                  // SIGTERM
-	f.queue("pgrep", []byte("456\n"), nil)      // poll: still running
-	f.queue("pkill", nil, nil)                  // SIGKILL
-	f.queue("pgrep", nil, &CodedError{Code: 1}) // verify: gone
+	f.queue("pkill", nil, nil)                                        // SIGTERM
+	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil) // poll: still running
+	f.queue("pkill", nil, nil)                                        // SIGKILL
+	f.queue("ps", []byte(""), nil)                                    // verify: gone
 
 	h, err := stopLinux(f.run, noSleep, "claude-desktop")
 	if err != nil {
@@ -319,6 +335,61 @@ func TestStopLinux_ForceKillNeeded(t *testing.T) {
 	}
 	if f.countCalls("pkill") != 2 {
 		t.Fatalf("expected SIGTERM then SIGKILL, got %d pkill calls", f.countCalls("pkill"))
+	}
+}
+
+// TestStopLinux_IgnoresZombiesAfterForceKill reproduces the exact scenario
+// hit testing on jumpbox: claude-desktop-unofficial (an Electron app) left
+// several zombie helper processes behind from earlier runs. A naive
+// `pgrep -x claude-desktop` matches those zombies forever, so even after
+// the real, live instance was successfully SIGKILLed, the old code
+// reported "still running after a force-kill attempt" - a false positive
+// that left Stop returning an error and Start never relaunching Desktop.
+func TestStopLinux_IgnoresZombiesAfterForceKill(t *testing.T) {
+	withSinglePoll(t)
+	f := newFakeRunner()
+	live := psLine("5525", "Sl", "claude-desktop")
+	zombie := psLine("1811", "Z", "claude-desktop")
+	f.queue("ps", []byte(live+"\n"+zombie), nil) // initial: live + stray zombies from earlier runs
+	f.queue("readlink", []byte("/usr/lib/claude-desktop-unofficial/claude-desktop\n"), nil)
+	f.queue("pkill", nil, nil)                   // SIGTERM
+	f.queue("ps", []byte(live+"\n"+zombie), nil) // poll: live one hasn't exited yet
+	f.queue("pkill", nil, nil)                   // SIGKILL
+	f.queue("ps", []byte(zombie), nil)           // verify: live one is dead, zombie lingers forever
+
+	h, err := stopLinux(f.run, noSleep, "claude-desktop")
+	if err != nil {
+		t.Fatalf("unexpected error: a lingering zombie should not count as still running: %v", err)
+	}
+	if !h.running {
+		t.Fatalf("expected running=true")
+	}
+}
+
+// TestStopLinux_PicksLivePIDNotZombieForExePath guards the other half of
+// the same bug: the PID used to resolve /proc/<pid>/exe for relaunching
+// must be a live process, not a zombie that happens to sort first (a
+// zombie's /proc/<pid>/exe is gone, so readlink on it would silently
+// return "" and break Start).
+func TestStopLinux_PicksLivePIDNotZombieForExePath(t *testing.T) {
+	zombie := psLine("1", "Z", "claude-desktop") // listed before the live one
+	live := psLine("5525", "Sl", "claude-desktop")
+	f := newFakeRunner()
+	f.queue("ps", []byte(zombie+"\n"+live), nil)
+	f.queue("readlink", []byte("/usr/lib/claude-desktop-unofficial/claude-desktop\n"), nil)
+	f.queue("pkill", nil, nil)
+	f.queue("ps", []byte(""), nil)
+
+	h, err := stopLinux(f.run, noSleep, "claude-desktop")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	readlinkArgs := strings.Join(f.calls[1].args, " ")
+	if !strings.Contains(readlinkArgs, "/5525/") {
+		t.Fatalf("expected readlink to target the live PID 5525, got args %q", readlinkArgs)
+	}
+	if h.exePath == "" {
+		t.Fatalf("expected a resolved exe path")
 	}
 }
 
