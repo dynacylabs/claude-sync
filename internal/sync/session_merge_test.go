@@ -86,6 +86,23 @@ func TestSessionMergeAddsRemoteOnlyEvents(t *testing.T) {
 	}
 }
 
+// A remote-only record over maxHistoryLineBytes (a large tool-result can
+// legitimately land in a session transcript) must abort the merge instead
+// of being silently treated as absent, the same guarantee
+// TestMergeHistoryPayloadsAbortsOnOversizedRemoteLine covers for history.jsonl.
+func TestSessionMergeAbortsOnOversizedRemoteLine(t *testing.T) {
+	local := `{"uuid":"a","type":"user"}` + "\n"
+	oversized := make([]byte, maxHistoryLineBytes+1)
+	for i := range oversized {
+		oversized[i] = 'x'
+	}
+	remote := string(oversized) + "\n"
+
+	if _, err := MergeSessionPayloads([]byte(local), []byte(remote), true); err == nil {
+		t.Fatal("expected the merge to abort instead of silently dropping the oversized remote-only record")
+	}
+}
+
 func TestSessionMergeIsIdempotent(t *testing.T) {
 	payload := `{"uuid":"a","type":"user"}` + "\n" + `{"type":"mode","mode":"normal"}` + "\n"
 	if added := mergeStr(t, payload, payload, true); len(added) != 0 {

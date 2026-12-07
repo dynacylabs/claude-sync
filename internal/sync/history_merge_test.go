@@ -152,6 +152,25 @@ func TestMergeHistoryPayloadsEmptySides(t *testing.T) {
 	}
 }
 
+// A remote-only line over maxHistoryLineBytes (a large tool-result payload
+// can legitimately land in history.jsonl) must abort the merge instead of
+// being silently treated as absent — forEachLine's skip-oversized-lines
+// behavior is only safe for reconstructing prompt history, never for a
+// merge whose result gets uploaded over the bucket copy.
+func TestMergeHistoryPayloadsAbortsOnOversizedRemoteLine(t *testing.T) {
+	local := historyLine("local prompt", 1000, "s1") + "\n"
+	oversized := make([]byte, maxHistoryLineBytes+1)
+	for i := range oversized {
+		oversized[i] = 'x'
+	}
+	remote := string(oversized) + "\n"
+
+	_, _, err := MergeHistoryPayloads([]byte(local), []byte(remote))
+	if err == nil {
+		t.Fatal("expected the merge to abort instead of silently dropping the oversized remote-only line")
+	}
+}
+
 // newTestMachine builds a Syncer with its own claude/state dirs but a shared
 // mock storage, simulating one of several machines syncing the same bucket.
 // All machines derive the same key from the same passphrase, as in real use.

@@ -109,6 +109,22 @@ func TestWithLargeObjectLimitCapsLargeConcurrencyNotSmall(t *testing.T) {
 	}
 }
 
+// Pull gates on task.remoteObj.Size * pullSizeEstimateFactor, not the raw
+// compressed size, because a highly compressible multi-gigabyte transcript
+// can have a small compressed size and would otherwise bypass the
+// large-object cap entirely. This pins the relationship between the two
+// constants: a compressed size comfortably under the threshold on its own
+// must still be caught once the estimate is applied.
+func TestPullSizeEstimateFactorCatchesHighlyCompressibleObjects(t *testing.T) {
+	const compressedSize = 3 * 1024 * 1024
+	if compressedSize >= largeObjectThreshold {
+		t.Fatalf("test setup is wrong: %d should be under largeObjectThreshold (%d) on its own", compressedSize, largeObjectThreshold)
+	}
+	if compressedSize*pullSizeEstimateFactor < largeObjectThreshold {
+		t.Errorf("pullSizeEstimateFactor (%d) is too small: a %d-byte compressed object isn't treated as potentially large", pullSizeEstimateFactor, compressedSize)
+	}
+}
+
 // raceInjectingStorage simulates a live process appending to the local file
 // at the exact moment uploadFile hands the already-read bytes off to
 // storage.Upload — the race the localForm fix closes for every synced file,

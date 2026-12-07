@@ -56,7 +56,7 @@ func MergeSessionPayloads(local, remote []byte, localNewer bool) (addedLines [][
 	uuids := make(map[string]bool)
 	localFinal := make(map[string][]byte) // last local state record per type
 
-	err = forEachLine(bytes.NewReader(local), func(line []byte) {
+	err = forEachLineStrict(bytes.NewReader(local), func(line []byte) {
 		rawCount[string(line)]++
 		var r sessionRecord
 		if json.Unmarshal(line, &r) != nil {
@@ -77,7 +77,7 @@ func MergeSessionPayloads(local, remote []byte, localNewer bool) (addedLines [][
 	remoteFinal := make(map[string][]byte) // last remote state record per type
 	var remoteStateOrder []string
 
-	err = forEachLine(bytes.NewReader(remote), func(line []byte) {
+	err = forEachLineStrict(bytes.NewReader(remote), func(line []byte) {
 		var r sessionRecord
 		parseErr := json.Unmarshal(line, &r)
 		if parseErr == nil && r.UUID == "" && sessionStateTypes[r.Type] {

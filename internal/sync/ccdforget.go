@@ -51,6 +51,18 @@ func (s *Syncer) ForgetCCDSession(ctx context.Context, id string) (*ForgetCCDSes
 		return nil, fmt.Errorf("invalid session id %q", id)
 	}
 
+	// Tombstone first, before any destructive cleanup: if DeleteBatch, the
+	// local removal below, or this machine simply crashes partway through
+	// fails after the remote/local copies are already gone but before a
+	// tombstone exists, another machine could push its own stale local
+	// copy during that gap and resurrect the record with nothing left to
+	// block it. Publishing the tombstone up front keeps every later step
+	// here merely a (retryable) cleanup of copies the tombstone has
+	// already made harmless.
+	if err := s.uploadEncoded(ctx, CCDTombstonesPrefix+id, []byte("{}")); err != nil {
+		return nil, fmt.Errorf("failed to record tombstone: %w", err)
+	}
+
 	// Remote: list every record under the prefix and match by content, since
 	// the id a caller has (sessionId or cliSessionId) isn't derivable from
 	// the remote key alone (the key is org-id/filename).
@@ -99,13 +111,6 @@ func (s *Syncer) ForgetCCDSession(ctx context.Context, id string) (*ForgetCCDSes
 				}
 			}
 		}
-	}
-
-	// Tombstone: without this, a copy on another machine that this device's
-	// bucket access can't see right now — or one pushed again before that
-	// machine ever pulls this deletion — would simply recreate the record.
-	if err := s.uploadEncoded(ctx, CCDTombstonesPrefix+id, []byte("{}")); err != nil {
-		return result, fmt.Errorf("failed to record tombstone: %w", err)
 	}
 
 	if err := s.state.Save(); err != nil {
