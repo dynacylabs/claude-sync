@@ -5,6 +5,8 @@ package appctl
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // defaultProcessName is the exact process name claude-sync looks for on
@@ -69,6 +72,47 @@ func realLauncher(path string, args []string, env []string) error {
 		cmd.Env = env
 	}
 	return cmd.Start()
+}
+
+// runPowerShell runs script via powershell's -EncodedCommand instead of
+// -Command with the script text as a literal argument. -Command requires
+// the script to survive two independent layers of quoting/escaping intact
+// - Go's own Windows command-line argument encoding, then PowerShell's own
+// -Command argument parsing - and a script with nested quotes, backticks
+// or $ sigils (all of which these scripts need) can come out mangled, or
+// make powershell.exe exit nonzero with no output at all. Base64-encoding
+// the script as -EncodedCommand sidesteps both layers entirely: the actual
+// command-line argument is just [A-Za-z0-9+/=], immune to any shell or
+// argv escaping rule.
+func runPowerShell(run CommandRunner, script string) ([]byte, error) {
+	// powershell.exe -Command/-EncodedCommand exits nonzero whenever $? is
+	// false at the end, and a non-terminating error sets $? to false even
+	// when -ErrorAction SilentlyContinue suppressed it from being shown -
+	// so Get-Process finding no match (the ordinary, expected "Desktop
+	// isn't running" case) by itself makes powershell.exe report failure,
+	// confirmed live against a real machine with Desktop closed. The
+	// try/catch distinguishes that from an actual terminating error (a
+	// genuine failure), which still exits 1.
+	//
+	// $ProgressPreference: under -NonInteractive there's no host to render
+	// a progress bar, and on at least one real machine a module needing
+	// one for "Preparing modules for first use" (triggered by
+	// Get-Item/Get-Process, every run, not just the first) wrote a
+	// progress record anyway - serialized to the error stream as CLIXML
+	// with no interactive host to receive it, which also manifested as
+	// powershell.exe exiting 1. Silencing progress output avoids that
+	// entirely, on top of (not instead of) the try/catch above.
+	script = fmt.Sprintf(`$ProgressPreference = 'SilentlyContinue'; try { %s } catch { exit 1 }; exit 0`, script)
+	return run("powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellCommand(script))
+}
+
+func encodePowerShellCommand(script string) string {
+	u16 := utf16.Encode([]rune(script))
+	buf := make([]byte, len(u16)*2)
+	for i, v := range u16 {
+		binary.LittleEndian.PutUint16(buf[i*2:], v)
+	}
+	return base64.StdEncoding.EncodeToString(buf)
 }
 
 const (
@@ -291,7 +335,7 @@ func startWindows(run CommandRunner, h *Handle) error {
 		return fmt.Errorf("no executable path captured for %s, cannot relaunch", h.processName)
 	}
 	psCmd := fmt.Sprintf("Start-Process -FilePath '%s'", strings.ReplaceAll(h.exePath, "'", "''"))
-	_, err := run("powershell", "-NoProfile", "-NonInteractive", "-Command", psCmd)
+	_, err := runPowerShell(run, psCmd)
 	return err
 }
 
@@ -323,7 +367,7 @@ func windowsDesktopProcesses(run CommandRunner, name string) ([]windowsProcess, 
 		`Get-Process -Name '%s' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Get-Item $_.Path -ErrorAction SilentlyContinue).VersionInfo.ProductName -ne 'Claude Code' } | ForEach-Object { "$($_.Id)`+"`t"+`$($_.Path)" }`,
 		strings.ReplaceAll(name, "'", "''"),
 	)
-	out, err := run("powershell", "-NoProfile", "-NonInteractive", "-Command", psCmd)
+	out, err := runPowerShell(run, psCmd)
 	if err != nil {
 		return nil, fmt.Errorf("checking for running %s: %w", name, err)
 	}

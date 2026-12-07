@@ -1,11 +1,35 @@
 package appctl
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
+
+// decodedPowerShellScript reverses encodePowerShellCommand on the
+// -EncodedCommand argument of a powershell call, so tests can assert on the
+// actual script content instead of a base64 blob.
+func decodedPowerShellScript(t *testing.T, args []string) string {
+	t.Helper()
+	for i, a := range args {
+		if a == "-EncodedCommand" && i+1 < len(args) {
+			raw, err := base64.StdEncoding.DecodeString(args[i+1])
+			if err != nil {
+				t.Fatalf("-EncodedCommand argument is not valid base64: %v", err)
+			}
+			u16 := make([]uint16, len(raw)/2)
+			for j := range u16 {
+				u16[j] = uint16(raw[j*2]) | uint16(raw[j*2+1])<<8
+			}
+			return string(utf16.Decode(u16))
+		}
+	}
+	t.Fatalf("no -EncodedCommand argument found in %v", args)
+	return ""
+}
 
 // psLine formats one row the way `ps -eo pid,stat,comm -ww` would.
 func psLine(pid, stat, comm string) string {
@@ -374,9 +398,9 @@ func TestStartWindows(t *testing.T) {
 	if len(f.calls) != 1 || f.calls[0].name != "powershell" {
 		t.Fatalf("expected a single 'powershell' call, got %v", f.calls)
 	}
-	joined := strings.Join(f.calls[0].args, " ")
-	if !strings.Contains(joined, "Start-Process") || !strings.Contains(joined, h.exePath) {
-		t.Fatalf("unexpected powershell args: %q", joined)
+	script := decodedPowerShellScript(t, f.calls[0].args)
+	if !strings.Contains(script, "Start-Process") || !strings.Contains(script, h.exePath) {
+		t.Fatalf("unexpected powershell script: %q", script)
 	}
 }
 
@@ -397,12 +421,12 @@ func TestWindowsDesktopProcesses_ExcludesCLIByProductName(t *testing.T) {
 	if _, err := windowsDesktopProcesses(f.run, "Claude"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	joined := strings.Join(f.calls[0].args, " ")
-	if !strings.Contains(joined, "ProductName") || !strings.Contains(joined, "Claude Code") {
-		t.Fatalf("expected the probe to filter on ProductName != 'Claude Code', got %q", joined)
+	script := decodedPowerShellScript(t, f.calls[0].args)
+	if !strings.Contains(script, "ProductName") || !strings.Contains(script, "Claude Code") {
+		t.Fatalf("expected the probe to filter on ProductName != 'Claude Code', got %q", script)
 	}
-	if strings.Contains(joined, "MainWindowHandle") {
-		t.Fatalf("MainWindowHandle doesn't reliably distinguish Desktop from the CLI (verified against a real MSIX install) and must not be used: %q", joined)
+	if strings.Contains(script, "MainWindowHandle") {
+		t.Fatalf("MainWindowHandle doesn't reliably distinguish Desktop from the CLI (verified against a real MSIX install) and must not be used: %q", script)
 	}
 }
 
@@ -690,6 +714,46 @@ func TestStartLinux_ReplaysCapturedArgsAndEnv(t *testing.T) {
 	}
 	if strings.Join(gotEnv, ",") != "DISPLAY=:1,HOME=/home/user" {
 		t.Fatalf("env = %v, want the captured env replayed exactly", gotEnv)
+	}
+}
+
+// A script containing nested single/double quotes, a backtick, and $
+// sigils - exactly what every PowerShell script in this package needs -
+// must survive encodePowerShellCommand/-EncodedCommand intact. Passing the
+// same text as a literal -Command argument instead left it mangled by two
+// independent layers of quoting (Go's Windows argv encoding, then
+// PowerShell's own -Command parsing), reproduced live against a real
+// Windows install: powershell.exe exited 1 with no output at all.
+func TestPowerShellEncodingRoundTrips(t *testing.T) {
+	script := `Get-Process -Name 'Claude' | Where-Object { $_.Path -ne $null } | ForEach-Object { "$($_.Id)` + "`t" + `$($_.Path)" }`
+	f := newFakeRunner()
+	f.queue("powershell", nil, nil)
+
+	if _, err := runPowerShell(f.run, script); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := decodedPowerShellScript(t, f.calls[0].args)
+	if !strings.Contains(got, script) {
+		t.Fatalf("script round-trip mismatch (runPowerShell wraps the script, but must preserve it intact):\n got:  %q\n want to contain: %q", got, script)
+	}
+}
+
+// A non-terminating error suppressed by -ErrorAction SilentlyContinue (e.g.
+// Get-Process finding no match - the ordinary "Desktop isn't running" case)
+// sets $? to false, which makes powershell.exe itself exit nonzero even
+// though nothing actually went wrong - confirmed live against a real
+// machine with Desktop closed. runPowerShell's wrapper must swallow that
+// via try/catch and always exit 0 unless the script actually throws.
+func TestRunPowerShell_SuppressedErrorIsNotAFailure(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("powershell", nil, nil)
+
+	if _, err := runPowerShell(f.run, "irrelevant"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	script := decodedPowerShellScript(t, f.calls[0].args)
+	if !strings.Contains(script, "try {") || !strings.Contains(script, "} catch { exit 1 }; exit 0") {
+		t.Fatalf("expected the script to be wrapped in try/catch with an explicit exit 0, got %q", script)
 	}
 }
 
