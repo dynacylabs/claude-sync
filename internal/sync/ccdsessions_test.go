@@ -191,6 +191,52 @@ func TestCCDWindowsSessionsDirFallsBackToMSIX(t *testing.T) {
 	}
 }
 
+// A stale or fresh EMPTY directory in a higher-priority layout must not
+// shadow a lower-priority layout that actually holds records: every
+// candidate is searched for records before any empty one is accepted.
+func TestCCDWindowsSessionsDirPrefersPopulatedOverEarlierEmptyLayout(t *testing.T) {
+	profile := t.TempDir()
+	current := filepath.Join(profile, "AppData", "Local", "Claude-Data", "claude_abc123", "claude-code-sessions")
+	legacy := filepath.Join(profile, "AppData", "Roaming", "Claude", "claude-code-sessions")
+	if err := os.MkdirAll(current, 0700); err != nil {
+		t.Fatal(err)
+	}
+	recordDir := filepath.Join(legacy, "install-1", "org-1")
+	if err := os.MkdirAll(recordDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recordDir, "local_abc.json"), []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := ccdWindowsSessionsDir(profile); got != legacy {
+		t.Errorf("got %q, want populated legacy layout %q (empty current layout must not shadow it)", got, legacy)
+	}
+}
+
+// Same shadowing risk, but with the populated store in the lowest-priority
+// MSIX layout and an empty current-layout directory ahead of it.
+func TestCCDWindowsSessionsDirPrefersPopulatedMSIXOverEarlierEmptyLayout(t *testing.T) {
+	profile := t.TempDir()
+	current := filepath.Join(profile, "AppData", "Local", "Claude-Data", "claude_abc123", "claude-code-sessions")
+	msix := filepath.Join(profile, "AppData", "Local", "Packages", "Claude_pzs8sxrjxfjjc",
+		"LocalCache", "Roaming", "Claude", "claude-code-sessions")
+	if err := os.MkdirAll(current, 0700); err != nil {
+		t.Fatal(err)
+	}
+	recordDir := filepath.Join(msix, "install-1", "org-1")
+	if err := os.MkdirAll(recordDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recordDir, "local_abc.json"), []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := ccdWindowsSessionsDir(profile); got != msix {
+		t.Errorf("got %q, want populated msix layout %q (empty current layout must not shadow it)", got, msix)
+	}
+}
+
 // A record pushed from machine A must materialize on machine B under B's own
 // install-id directory (install-id is machine-specific and remapped).
 func TestCCDRecordSyncsAcrossMachines(t *testing.T) {
@@ -302,6 +348,44 @@ func TestCCDPullThenPushIsNoOp(t *testing.T) {
 		if strings.HasPrefix(key, CCDSessionsPrefix) {
 			t.Errorf("unchanged record %q was re-uploaded; pull's state.Hash doesn't match push's", key)
 		}
+	}
+}
+
+// If the local pointer file is removed (by Desktop, or the user) after a
+// pull already recorded its state, a later pull — with nothing new on the
+// remote side — must still restore it: the cached-state skip is keyed only
+// on whether the remote object changed, so without checking that the local
+// destination still exists it would otherwise skip forever, never noticing
+// the pointer is gone.
+func TestCCDPullRestoresPointerRemovedSinceLastPull(t *testing.T) {
+	store := newMockStorage()
+	pusher, ccdPusher := newCCDMachine(t, store, "install-aaa")
+	puller, ccdPuller := newCCDMachine(t, store, "install-bbb")
+	ctx := context.Background()
+
+	writeCCDRecord(t, ccdPusher, "install-aaa", "local_abc.json", ccdRecord("local_abc", "title", 1000))
+	writeFile(t, pusher.claudeDir, "CLAUDE.md", "# a")
+	if _, err := pusher.syncer.Push(ctx); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if _, err := puller.syncer.Pull(ctx); err != nil {
+		t.Fatalf("first pull: %v", err)
+	}
+	readCCDRecord(t, ccdPuller, "install-bbb", "local_abc.json") // sanity: materialized
+
+	// Desktop (or the user) removes the local pointer. The remote object and
+	// this machine's sync state are untouched.
+	if err := os.Remove(filepath.Join(ccdPuller, "install-bbb", testOrg, "local_abc.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := puller.syncer.Pull(ctx); err != nil {
+		t.Fatalf("second pull: %v", err)
+	}
+
+	got := readCCDRecord(t, ccdPuller, "install-bbb", "local_abc.json")
+	if !strings.Contains(got, "title") {
+		t.Errorf("pointer removed since the last pull was not restored: %q", got)
 	}
 }
 
@@ -517,6 +601,38 @@ func TestCCDPushSkipsPointerWithoutSyncedTranscript(t *testing.T) {
 
 	if _, err := store.Head(ctx, "_ccd-sessions/"+testOrg+"/local_abc.json"); err == nil {
 		t.Error("pointer without a synced transcript was pushed")
+	}
+}
+
+// Narrowing sync_paths to exclude "projects" must have the same effect as
+// the transcript not existing at all: ccdSyncedSessionIDs has to agree with
+// what regular sync actually syncs, or a pointer gets pushed for a
+// transcript this device deliberately never uploads — recreating the
+// dangling sidebar entry the synced-transcript filter exists to prevent.
+// Unlike TestCCDPushSkipsPointerWithoutSyncedTranscript, the transcript file
+// still exists on disk here; only the sync scope excludes it.
+func TestCCDPushSkipsPointerWhenProjectsOutsideSyncPaths(t *testing.T) {
+	store := newMockStorage()
+	machine, ccdDir := newCCDMachine(t, store, "install-aaa")
+	ctx := context.Background()
+
+	// newCCDMachine already planted a transcript for testCLISessionID under
+	// projects/ — leave it in place, but narrow sync_paths so "projects" is
+	// no longer synced.
+	machine.syncer.cfg.SyncPaths = []string{"CLAUDE.md"}
+
+	if ids := machine.syncer.ccdSyncedSessionIDs(); ids[testCLISessionID] {
+		t.Fatalf("cliSessionId counted as synced despite projects/ being outside sync_paths: %v", ids)
+	}
+
+	writeCCDRecord(t, ccdDir, "install-aaa", "local_abc.json", ccdRecord("local_abc", "orphan", 1000))
+	writeFile(t, machine.claudeDir, "CLAUDE.md", "# a")
+	if _, err := machine.syncer.Push(ctx); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	if _, err := store.Head(ctx, "_ccd-sessions/"+testOrg+"/local_abc.json"); err == nil {
+		t.Error("pointer for a transcript outside sync_paths was pushed")
 	}
 }
 

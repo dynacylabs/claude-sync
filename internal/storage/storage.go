@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 )
 
@@ -39,6 +40,40 @@ const (
 // in-memory download on any machine this runs on.
 const MaxDownloadSize = 2 * 1024 * 1024 * 1024
 
+// limitedReadCloser wraps a ReadCloser so that reading more than limit bytes
+// returns an error instead of silently truncating or requiring the caller to
+// buffer the whole body just to check its length. Adapters use this instead
+// of each re-implementing "download, then measure" — the point of streaming
+// Download in the first place is to never hold a full oversized object in
+// memory at once.
+type limitedReadCloser struct {
+	r     io.Reader
+	c     io.Closer
+	key   string
+	limit int64
+	read  int64
+}
+
+func (l *limitedReadCloser) Read(p []byte) (int, error) {
+	n, err := l.r.Read(p)
+	l.read += int64(n)
+	if l.read > l.limit {
+		return n, fmt.Errorf("file %s exceeds maximum download size of %d bytes", l.key, l.limit)
+	}
+	return n, err
+}
+
+func (l *limitedReadCloser) Close() error {
+	return l.c.Close()
+}
+
+// LimitReadCloser wraps rc so that reading more than limit bytes from it
+// returns an error identifying key, instead of reading an unbounded or
+// maliciously oversized object fully into memory.
+func LimitReadCloser(rc io.ReadCloser, key string, limit int64) io.ReadCloser {
+	return &limitedReadCloser{r: rc, c: rc, key: key, limit: limit}
+}
+
 // ObjectInfo contains metadata about a stored object
 type ObjectInfo struct {
 	Key          string
@@ -52,8 +87,11 @@ type Storage interface {
 	// Upload stores data with the given key
 	Upload(ctx context.Context, key string, data []byte) error
 
-	// Download retrieves data for the given key
-	Download(ctx context.Context, key string) ([]byte, error)
+	// Download retrieves data for the given key as a stream. The caller must
+	// Close it. Adapters wrap the body with LimitReadCloser so the error
+	// surfaces mid-read instead of requiring every caller to buffer the
+	// whole object just to enforce MaxDownloadSize.
+	Download(ctx context.Context, key string) (io.ReadCloser, error)
 
 	// Delete removes the object with the given key
 	Delete(ctx context.Context, key string) error

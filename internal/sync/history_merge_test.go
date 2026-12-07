@@ -1,8 +1,10 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -384,7 +386,11 @@ func TestPushAbortsWhenRemoteHistoryUnreadable(t *testing.T) {
 		t.Fatal("push should report an error when the remote history cannot be decoded")
 	}
 
-	remote, err := store.Download(ctx, "history.jsonl.age")
+	remoteRC, err := store.Download(ctx, "history.jsonl.age")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := io.ReadAll(remoteRC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +422,11 @@ func TestPushAbortsOnTransientHeadError(t *testing.T) {
 	if _, err := seeder.syncer.Push(ctx); err != nil {
 		t.Fatalf("seed push: %v", err)
 	}
-	remoteBefore, err := store.Download(ctx, "history.jsonl.age")
+	remoteBeforeRC, err := store.Download(ctx, "history.jsonl.age")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteBefore, err := io.ReadAll(remoteBeforeRC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +439,11 @@ func TestPushAbortsOnTransientHeadError(t *testing.T) {
 		t.Fatal("push should report an error when Head fails transiently")
 	}
 
-	remoteAfter, err := store.Download(ctx, "history.jsonl.age")
+	remoteAfterRC, err := store.Download(ctx, "history.jsonl.age")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteAfter, err := io.ReadAll(remoteAfterRC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,5 +515,88 @@ func TestPullMergePreservesUnparseableLocalLines(t *testing.T) {
 	}
 	if !strings.Contains(got, "from A") {
 		t.Errorf("remote entry not appended:\n%q", got)
+	}
+}
+
+// concurrentAppendOnDownloadStorage simulates a live Claude Code session
+// appending its own history line to the local file at the exact moment
+// mergeHistoryForPush fetches the remote copy over the network — the window
+// between uploadFile's initial read and the merge's append.
+type concurrentAppendOnDownloadStorage struct {
+	storage.Storage
+	path     string
+	extra    []byte
+	injected bool
+}
+
+func (c *concurrentAppendOnDownloadStorage) Download(ctx context.Context, key string) (io.ReadCloser, error) {
+	if !c.injected {
+		c.injected = true
+		f, err := os.OpenFile(c.path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := f.Write(c.extra); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return c.Storage.Download(ctx, key)
+}
+
+// A line a live session appends while mergeHistoryForPush is mid-merge
+// (downloading the remote copy to union with the stale, pre-append local
+// snapshot) must still end up in the bucket from this same push — not just
+// on disk, waiting for a push that might never come before a crash.
+func TestPushUploadsLineAppendedDuringHistoryMerge(t *testing.T) {
+	store := newMockStorage()
+	seeder := newTestMachine(t, store)
+	ctx := context.Background()
+
+	writeFile(t, seeder.claudeDir, HistoryFile, historyLine("remote only", 1000, "s-remote")+"\n")
+	if _, err := seeder.syncer.Push(ctx); err != nil {
+		t.Fatalf("seed push: %v", err)
+	}
+
+	machine := newTestMachine(t, store)
+	fullPath := filepath.Join(machine.claudeDir, HistoryFile)
+	writeFile(t, machine.claudeDir, HistoryFile, historyLine("local only", 2000, "s-local")+"\n")
+
+	liveLine := historyLine("concurrent live append", 3000, "s-live") + "\n"
+	machine.syncer.storage = &concurrentAppendOnDownloadStorage{
+		Storage: store,
+		path:    fullPath,
+		extra:   []byte(liveLine),
+	}
+
+	if _, err := machine.syncer.Push(ctx); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	onDisk := readFile(t, machine.claudeDir, HistoryFile)
+	if !strings.Contains(onDisk, "concurrent live append") {
+		t.Fatalf("concurrent line missing from local file (test setup is wrong): %q", onDisk)
+	}
+
+	remoteRC, err := store.Download(ctx, "history.jsonl.age")
+	if err != nil {
+		t.Fatalf("download bucket history: %v", err)
+	}
+	remoteEncrypted, err := io.ReadAll(remoteRC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decrypted, err := machine.syncer.decryptAndDecompress(bytes.NewReader(remoteEncrypted), maxDecompressedSize)
+	if err != nil {
+		t.Fatalf("decrypt bucket history: %v", err)
+	}
+	if !strings.Contains(string(decrypted), "concurrent live append") {
+		t.Errorf("the line appended during the merge's network round-trip was lost from this push's upload:\n%s", decrypted)
+	}
+	if !strings.Contains(string(decrypted), "local only") || !strings.Contains(string(decrypted), "remote only") {
+		t.Errorf("upload should still contain both machines' original lines:\n%s", decrypted)
 	}
 }

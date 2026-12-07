@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -36,6 +37,15 @@ import (
 
 // CCDSessionsPrefix is the reserved remote prefix for desktop session records.
 const CCDSessionsPrefix = "_ccd-sessions/"
+
+// CCDTombstonesPrefix is the reserved remote prefix for forgotten-session
+// markers. Session records only ever grow through ordinary push/pull (see
+// above), so ForgetCCDSession's permanent removal needs its own propagation:
+// a tombstone here, keyed by the forgotten sessionId/cliSessionId, tells
+// every other machine's push to delete its own stale local copy instead of
+// re-uploading it, and every pull to delete a resurrected remote copy
+// instead of re-materializing it.
+const CCDTombstonesPrefix = "_ccd-tombstones/"
 
 // ccdPointerFreshWindow guards against racing the desktop app's own write: a
 // pointer file modified more recently than this is left alone on pull, since
@@ -96,49 +106,42 @@ func (s *Syncer) ccdSessionsDir() string {
 	}
 }
 
-// ccdWindowsSessionsDir picks among Windows' three possible store layouts.
-// Candidates are tried in order from most to least current: a stale leftover
-// from an older install must never shadow the real one. Within the two
-// globbed candidates (current packaged layout, MSIX redirect fallback),
-// a hostile or stale package dir matching the glob must also not shadow the
-// real one, so the one actually holding records wins; a single empty match
-// is still accepted (fresh install, records arrive via pull).
+// ccdWindowsSessionsDir picks among Windows' three possible store layouts:
+// the current packaged layout, the legacy Roaming layout, and the MSIX
+// redirect fallback — in that priority order. Every candidate directory
+// across all three layouts is searched, in priority order, for one that
+// actually holds records before any empty candidate is accepted: otherwise
+// a stale leftover from an older install (empty, or present but empty) would
+// shadow a real, populated store that happens to sit in a lower-priority
+// layout. Only when nothing holds records does layout priority decide the
+// fallback — picking the first candidate that exists at all, so a fresh
+// install with no records yet (they arrive via pull) still gets a usable
+// directory.
 func ccdWindowsSessionsDir(profile string) string {
-	preferHoldingRecords := func(pattern string) (dir string, ok bool) {
-		matches, _ := filepath.Glob(pattern)
-		first := ""
-		for _, m := range matches {
-			info, err := os.Stat(m)
-			if err != nil || !info.IsDir() {
-				continue
-			}
-			if first == "" {
-				first = m
-			}
-			if recs, err := ccdLocalRecords(m); err == nil && len(recs) > 0 {
-				return m, true
-			}
+	var candidates []string
+	if matches, _ := filepath.Glob(filepath.Join(profile, "AppData", "Local", "Claude-Data", "claude_*", "claude-code-sessions")); len(matches) > 0 {
+		candidates = append(candidates, matches...)
+	}
+	candidates = append(candidates, filepath.Join(profile, "AppData", "Roaming", "Claude", "claude-code-sessions"))
+	if matches, _ := filepath.Glob(filepath.Join(profile, "AppData", "Local", "Packages",
+		"Claude_*", "LocalCache", "Roaming", "Claude", "claude-code-sessions")); len(matches) > 0 {
+		candidates = append(candidates, matches...)
+	}
+
+	firstExisting := ""
+	for _, c := range candidates {
+		info, err := os.Stat(c)
+		if err != nil || !info.IsDir() {
+			continue
 		}
-		return first, first != ""
+		if firstExisting == "" {
+			firstExisting = c
+		}
+		if recs, err := ccdLocalRecords(c); err == nil && len(recs) > 0 {
+			return c
+		}
 	}
-
-	if dir, ok := preferHoldingRecords(filepath.Join(profile, "AppData", "Local", "Claude-Data", "claude_*", "claude-code-sessions")); ok {
-		return dir
-	}
-
-	if dir := filepath.Join(profile, "AppData", "Roaming", "Claude", "claude-code-sessions"); func() bool {
-		info, err := os.Stat(dir)
-		return err == nil && info.IsDir()
-	}() {
-		return dir
-	}
-
-	if dir, ok := preferHoldingRecords(filepath.Join(profile, "AppData", "Local", "Packages",
-		"Claude_*", "LocalCache", "Roaming", "Claude", "claude-code-sessions")); ok {
-		return dir
-	}
-
-	return ""
+	return firstExisting
 }
 
 // ccdSafeSegment allows only the flat charset used by real org ids
@@ -190,35 +193,24 @@ func ccdCLISessionID(data []byte) string {
 // cliSessionId isn't in this set names a transcript this device doesn't have
 // or has excluded — syncing it would leave a dangling sidebar entry elsewhere
 // that 404s when clicked.
+// ccdSyncedSessionIDs returns the cliSessionIds of every transcript this
+// device actually syncs. It scans via the same effective local-file set
+// regular push/pull uses (syncPaths + isExcluded) rather than walking
+// ~/.claude/projects directly: if a user's sync_paths narrows or omits
+// "projects" entirely, a local transcript under it is never synced, so its
+// Desktop pointer must not be treated as eligible either — that would
+// recreate the dangling sidebar entry this filter exists to prevent.
 func (s *Syncer) ccdSyncedSessionIDs() map[string]bool {
 	ids := make(map[string]bool)
-	projectsDir := filepath.Join(s.claudeDir, "projects")
-	projectDirs, err := os.ReadDir(projectsDir)
+	localFiles, err := GetLocalFiles(s.claudeDir, s.syncPaths(), s.isExcluded)
 	if err != nil {
 		return ids
 	}
-	for _, projectDir := range projectDirs {
-		if !projectDir.IsDir() {
+	for relPath := range localFiles {
+		if !strings.HasPrefix(relPath, "projects/") || !strings.HasSuffix(relPath, ".jsonl") {
 			continue
 		}
-		relDir := filepath.ToSlash(filepath.Join("projects", projectDir.Name()))
-		if s.isExcluded(relDir) {
-			continue
-		}
-		files, err := os.ReadDir(filepath.Join(projectsDir, projectDir.Name()))
-		if err != nil {
-			continue
-		}
-		for _, f := range files {
-			name := f.Name()
-			if f.IsDir() || !strings.HasSuffix(name, ".jsonl") {
-				continue
-			}
-			if s.isExcluded(relDir + "/" + name) {
-				continue
-			}
-			ids[strings.TrimSuffix(name, ".jsonl")] = true
-		}
+		ids[strings.TrimSuffix(path.Base(relPath), ".jsonl")] = true
 	}
 	return ids
 }
@@ -348,6 +340,100 @@ func ccdLocalRecords(ccdDir string) (map[string]string, error) {
 	return records, nil
 }
 
+// ccdAllLocalRecordPaths returns every local_*.json record file under every
+// install/org directory in ccdDir — unlike ccdLocalRecords, it does not
+// collapse duplicates across reinstalls down to one LWW winner.
+// ForgetCCDSession needs every copy: a stale loser left behind by an old
+// reinstall is otherwise never removed, and can resurrect a "forgotten"
+// record if a later push happens to select it as that key's winner.
+func ccdAllLocalRecordPaths(ccdDir string) ([]string, error) {
+	var paths []string
+	installs, err := os.ReadDir(ccdDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, inst := range installs {
+		if !inst.IsDir() {
+			continue
+		}
+		orgs, err := os.ReadDir(filepath.Join(ccdDir, inst.Name()))
+		if err != nil {
+			continue
+		}
+		for _, org := range orgs {
+			if !org.IsDir() {
+				continue
+			}
+			files, err := os.ReadDir(filepath.Join(ccdDir, inst.Name(), org.Name()))
+			if err != nil {
+				continue
+			}
+			for _, f := range files {
+				if f.IsDir() || !strings.HasPrefix(f.Name(), "local_") || !strings.HasSuffix(f.Name(), ".json") {
+					continue
+				}
+				paths = append(paths, filepath.Join(ccdDir, inst.Name(), org.Name(), f.Name()))
+			}
+		}
+	}
+	return paths, nil
+}
+
+// ccdRecordSessionIDs extracts a session record's own sessionId and
+// cliSessionId, or two empty strings if data isn't a valid record.
+func ccdRecordSessionIDs(data []byte) (sessionID, cliSessionID string) {
+	var m struct {
+		SessionID    string `json:"sessionId"`
+		CLISessionID string `json:"cliSessionId"`
+	}
+	if json.Unmarshal(data, &m) != nil {
+		return "", ""
+	}
+	return m.SessionID, m.CLISessionID
+}
+
+// purgeTombstonedLocalRecords removes every local record file under ccdDir
+// (every install directory, not just the LWW-deduped winner) whose own
+// sessionId or cliSessionId has been permanently forgotten. A no-op when
+// tombstoned is empty, so callers can pass it unconditionally.
+func purgeTombstonedLocalRecords(ccdDir string, tombstoned map[string]bool) {
+	if len(tombstoned) == 0 {
+		return
+	}
+	allPaths, err := ccdAllLocalRecordPaths(ccdDir)
+	if err != nil {
+		return
+	}
+	for _, path := range allPaths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		sessionID, cliSessionID := ccdRecordSessionIDs(raw)
+		if tombstoned[sessionID] || tombstoned[cliSessionID] {
+			_ = os.Remove(path)
+		}
+	}
+}
+
+// ccdTombstonedIDs lists every id ForgetCCDSession has permanently removed.
+// A listing failure degrades to "no tombstones this cycle" rather than
+// blocking push or pull — the same best-effort convention as
+// ccdLocalRecords.
+func (s *Syncer) ccdTombstonedIDs(ctx context.Context) map[string]bool {
+	ids := make(map[string]bool)
+	objects, err := s.storage.List(ctx, CCDTombstonesPrefix)
+	if err != nil {
+		return ids
+	}
+	for _, obj := range objects {
+		if id := strings.TrimPrefix(obj.Key, CCDTombstonesPrefix); id != "" {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
 // ccdInstallDir picks the install directory pulled records are written into:
 // the most recently modified one (the active install). Empty when none exist.
 func ccdInstallDir(ccdDir string) string {
@@ -385,6 +471,14 @@ func (s *Syncer) pushCCDSessions(ctx context.Context, result *SyncResult) {
 	if ccdDir == "" {
 		return
 	}
+
+	// Clean up any local copy of a record someone has permanently forgotten
+	// (see ForgetCCDSession) before uploading anything — otherwise a stale
+	// straggler left on this machine (possibly in an install directory
+	// ccdLocalRecords wouldn't even pick as the LWW winner) would resurrect
+	// the record in the bucket for every machine.
+	purgeTombstonedLocalRecords(ccdDir, s.ccdTombstonedIDs(ctx))
+
 	records, err := ccdLocalRecords(ccdDir)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Errorf("ccd sessions: %w", err))
@@ -470,6 +564,13 @@ func (s *Syncer) pullCCDSessions(ctx context.Context, result *SyncResult) {
 		return
 	}
 	syncedIDs := s.ccdSyncedSessionIDs()
+	tombstoned := s.ccdTombstonedIDs(ctx)
+
+	// A machine that only ever pulls (never pushes) would otherwise never
+	// notice a forgotten record once its remote object is gone — the loop
+	// below only revisits ids that still have a remote object to iterate.
+	// Purge local stragglers directly, the same way push does.
+	purgeTombstonedLocalRecords(ccdDir, tombstoned)
 
 	for _, obj := range objects {
 		rel := strings.TrimPrefix(obj.Key, CCDSessionsPrefix)
@@ -486,8 +587,16 @@ func (s *Syncer) pullCCDSessions(ctx context.Context, result *SyncResult) {
 			continue
 		}
 
-		if st := s.state.GetFile(obj.Key); st != nil && !obj.LastModified.After(st.Uploaded) {
-			continue
+		// The cached-state skip only makes sense while the local pointer it
+		// describes still exists: if Desktop (or the user) removed it since
+		// the last pull, LastModified staying behind st.Uploaded would make
+		// every future pull skip restoring it forever, even though the
+		// remote object the sidebar entry depends on is still there.
+		dest := filepath.Join(installDir, org, name)
+		if _, statErr := os.Stat(dest); statErr == nil {
+			if st := s.state.GetFile(obj.Key); st != nil && !obj.LastModified.After(st.Uploaded) {
+				continue
+			}
 		}
 
 		remote, err := s.fetchDecoded(ctx, obj.Key, obj.Key)
@@ -498,6 +607,17 @@ func (s *Syncer) pullCCDSessions(ctx context.Context, result *SyncResult) {
 		// Never materialize invalid JSON into the app's live store, and strip
 		// permission-adjacent fields a hostile or older-binary record carries.
 		if !json.Valid(remote) {
+			continue
+		}
+		// A record someone has permanently forgotten (see ForgetCCDSession)
+		// must not be resurrected here: delete this machine's local copy if
+		// it has one, and delete the remote object too, in case it only
+		// exists because another machine pushed a stale local copy after
+		// the forget but before it ever pulled the tombstone.
+		if sessionID, cliSessionID := ccdRecordSessionIDs(remote); tombstoned[sessionID] || tombstoned[cliSessionID] {
+			_ = os.Remove(dest)
+			_ = s.storage.Delete(ctx, obj.Key)
+			s.state.RemoveFile(obj.Key)
 			continue
 		}
 		remote = ccdStripLocalFields(remote)
@@ -514,7 +634,6 @@ func (s *Syncer) pullCCDSessions(ctx context.Context, result *SyncResult) {
 			continue
 		}
 
-		dest := filepath.Join(installDir, org, name)
 		if raw, err := os.ReadFile(dest); err == nil {
 			local := ccdStripLocalFields(raw)
 			if HashBytes(local) == HashBytes(remote) {
