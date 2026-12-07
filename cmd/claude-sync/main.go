@@ -1037,7 +1037,11 @@ func withDesktopRestart(cfg *config.Config, restart bool, fn func() error) error
 	}
 	handle, stopErr := appctl.Stop(cfg.DesktopProcessName)
 	if stopErr != nil {
-		printWarning("Could not stop Claude Desktop: " + stopErr.Error())
+		// stopErr can mean Desktop is confirmed still running even after a
+		// force-kill attempt - proceeding anyway would sync while it's
+		// still reading/writing the very files this flag exists to
+		// protect, so abort instead of just warning and continuing.
+		return fmt.Errorf("could not stop Claude Desktop, aborting: %w", stopErr)
 	}
 
 	fnErr := fn()
@@ -1199,7 +1203,7 @@ Examples:
 					return err
 				}
 				if hasExisting && !force {
-					return handleFirstPullWithExistingFiles(ctx, syncer, dryRun)
+					return handleFirstPullWithExistingFiles(ctx, cfg, syncer, dryRun, restartDesktop)
 				}
 			}
 
@@ -2369,7 +2373,7 @@ func hasExistingClaudeFiles(cfg *config.Config) (bool, error) {
 
 // handleFirstPullWithExistingFiles handles the case where the user is pulling
 // for the first time but already has local files that could be overwritten
-func handleFirstPullWithExistingFiles(ctx context.Context, syncer *sync.Syncer, dryRun bool) error {
+func handleFirstPullWithExistingFiles(ctx context.Context, cfg *config.Config, syncer *sync.Syncer, dryRun, restartDesktop bool) error {
 	// Get preview of what would happen
 	preview, err := syncer.PreviewPull(ctx)
 	if err != nil {
@@ -2449,12 +2453,12 @@ func handleFirstPullWithExistingFiles(ctx context.Context, syncer *sync.Syncer, 
 		}
 		printSuccess("Backup created: " + backupDir)
 		fmt.Println()
-		return executePull(ctx, syncer)
+		return withDesktopRestart(cfg, restartDesktop, func() error { return executePull(ctx, syncer) })
 
 	case 1:
 		// Proceed without backup
 		fmt.Println()
-		return executePull(ctx, syncer)
+		return withDesktopRestart(cfg, restartDesktop, func() error { return executePull(ctx, syncer) })
 
 	default:
 		// Abort

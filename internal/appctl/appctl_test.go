@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// psLine formats one row the way `ps -eo pid,stat,comm` would.
+// psLine formats one row the way `ps -eo pid,stat,comm -ww` would.
 func psLine(pid, stat, comm string) string {
 	return fmt.Sprintf("%s %s %s", pid, stat, comm)
 }
@@ -50,6 +50,13 @@ func (f *fakeRunner) run(name string, args ...string) ([]byte, error) {
 	return out, err
 }
 
+// runBounded adapts fakeRunner to TimeoutRunner. Tests are synchronous and
+// instant, so the timeout itself is never meaningful here - only that the
+// right command/args were sent.
+func (f *fakeRunner) runBounded(_ time.Duration, name string, args ...string) ([]byte, error) {
+	return f.run(name, args...)
+}
+
 func (f *fakeRunner) countCalls(name string) int {
 	n := 0
 	for _, c := range f.calls {
@@ -78,7 +85,7 @@ func TestStopDarwin_NotRunning(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("ps", []byte(""), nil)
 
-	h, err := stopDarwin(f.run, noSleep, "Claude")
+	h, err := stopDarwin(f.run, f.runBounded, noSleep, "Claude")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -96,16 +103,36 @@ func TestStopDarwin_GracefulQuitSucceeds(t *testing.T) {
 	f.queue("osascript", nil, nil)                            // quit
 	f.queue("ps", []byte(""), nil)                            // poll: exited
 
-	h, err := stopDarwin(f.run, noSleep, "Claude")
+	h, err := stopDarwin(f.run, f.runBounded, noSleep, "Claude")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !h.running {
 		t.Fatalf("expected running=true (Desktop was running before Stop)")
 	}
-	if f.countCalls("pkill") != 0 {
+	if f.countCalls("kill") != 0 {
 		t.Fatalf("should not force-kill after a clean graceful quit")
 	}
+}
+
+// The graceful quit must go through the bounded runner, sharing gracePeriod
+// as its own deadline - an Apple Event to an unresponsive app can otherwise
+// itself block far longer than that.
+func TestStopDarwin_GracefulQuitIsBounded(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil)
+	f.queue("osascript", nil, nil)
+	f.queue("ps", []byte(""), nil)
+
+	if _, err := stopDarwin(f.run, f.runBounded, noSleep, "Claude"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, c := range f.calls {
+		if c.name == "osascript" {
+			return
+		}
+	}
+	t.Fatalf("expected an osascript call via the bounded runner")
 }
 
 func TestStopDarwin_ForceKillNeeded(t *testing.T) {
@@ -114,18 +141,32 @@ func TestStopDarwin_ForceKillNeeded(t *testing.T) {
 	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // initial check: running
 	f.queue("osascript", nil, nil)                            // quit (ignored by app)
 	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // poll: still running -> grace period expires
-	f.queue("pkill", nil, nil)                                // force kill
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // re-check to get the PIDs to signal
+	f.queue("kill", nil, nil)                                 // force kill
 	f.queue("ps", []byte(""), nil)                            // verify: gone
 
-	h, err := stopDarwin(f.run, noSleep, "Claude")
+	h, err := stopDarwin(f.run, f.runBounded, noSleep, "Claude")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !h.running {
 		t.Fatalf("expected running=true")
 	}
-	if f.countCalls("pkill") != 1 {
-		t.Fatalf("expected exactly one force-kill attempt, got %d", f.countCalls("pkill"))
+	if f.countCalls("kill") != 1 {
+		t.Fatalf("expected exactly one force-kill attempt, got %d", f.countCalls("kill"))
+	}
+	// Signaled by PID, never by name - pkill/pgrep's own name matching
+	// doesn't escape regex metacharacters in a configured override.
+	for _, c := range f.calls {
+		if c.name == "kill" {
+			joined := strings.Join(c.args, " ")
+			if !strings.Contains(joined, "-9") || !strings.Contains(joined, "123") {
+				t.Fatalf("expected `kill -9 123`, got args %v", c.args)
+			}
+			if strings.Contains(joined, "Claude") {
+				t.Fatalf("kill should signal PIDs, not the process name: %v", c.args)
+			}
+		}
 	}
 }
 
@@ -135,10 +176,11 @@ func TestStopDarwin_StillRunningAfterForceKill(t *testing.T) {
 	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // initial: running
 	f.queue("osascript", nil, nil)
 	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // poll: still running
-	f.queue("pkill", nil, nil)
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // re-check to get the PIDs to signal
+	f.queue("kill", nil, nil)
 	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // verify: still running
 
-	_, err := stopDarwin(f.run, noSleep, "Claude")
+	_, err := stopDarwin(f.run, f.runBounded, noSleep, "Claude")
 	if err == nil {
 		t.Fatalf("expected an error when Desktop survives a force-kill")
 	}
@@ -148,7 +190,7 @@ func TestStopDarwin_PsErrorPropagates(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("ps", nil, fmt.Errorf("ps: command not found"))
 
-	_, err := stopDarwin(f.run, noSleep, "Claude")
+	_, err := stopDarwin(f.run, f.runBounded, noSleep, "Claude")
 	if err == nil {
 		t.Fatalf("expected an error to propagate when ps itself fails")
 	}
@@ -167,15 +209,36 @@ func TestStopDarwin_IgnoresZombiesAfterForceKill(t *testing.T) {
 	f.queue("ps", []byte(live+"\n"+zombie), nil) // initial: live + a stray zombie
 	f.queue("osascript", nil, nil)
 	f.queue("ps", []byte(live+"\n"+zombie), nil) // poll: live one hasn't exited yet
-	f.queue("pkill", nil, nil)                   // force kill
+	f.queue("ps", []byte(live+"\n"+zombie), nil) // re-check to get the PIDs to signal
+	f.queue("kill", nil, nil)                    // force kill
 	f.queue("ps", []byte(zombie), nil)           // verify: live one is gone, zombie lingers forever
 
-	h, err := stopDarwin(f.run, noSleep, "Claude")
+	h, err := stopDarwin(f.run, f.runBounded, noSleep, "Claude")
 	if err != nil {
 		t.Fatalf("unexpected error: a lingering zombie should not count as still running: %v", err)
 	}
 	if !h.running {
 		t.Fatalf("expected running=true")
+	}
+	if f.countCalls("kill") != 1 {
+		t.Fatalf("expected a force-kill attempt, got %d", f.countCalls("kill"))
+	}
+}
+
+// On macOS, ps reports comm as the full executable path for many apps
+// (e.g. "/Applications/Claude.app/Contents/MacOS/Claude"), not the bare
+// name - livePIDs must compare basenames, or it would wrongly conclude
+// Desktop is never running at all.
+func TestLivePIDs_MatchesDarwinFullPathComm(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLine("123", "Sl", "/Applications/Claude.app/Contents/MacOS/Claude")), nil)
+
+	pids, err := livePIDs(f.run, "Claude")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pids) != 1 || pids[0] != "123" {
+		t.Fatalf("pids = %v, want [123]", pids)
 	}
 }
 
@@ -196,6 +259,12 @@ func TestStartDarwin(t *testing.T) {
 
 // --- windows ---
 
+// windowsProcLine formats one line the way windowsDesktopProcesses expects
+// from its PowerShell probe: "<pid>\t<path>".
+func windowsProcLine(pid, path string) string {
+	return pid + "\t" + path
+}
+
 func TestStopWindows_NotRunning(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("powershell", []byte(""), nil)
@@ -214,19 +283,30 @@ func TestStopWindows_NotRunning(t *testing.T) {
 
 func TestStopWindows_GracefulQuitSucceeds(t *testing.T) {
 	f := newFakeRunner()
-	f.queue("powershell", []byte(`C:\Program Files\Claude\Claude.exe`), nil) // initial check
-	f.queue("taskkill", nil, nil)                                            // graceful
-	f.queue("powershell", []byte(""), nil)                                   // poll: exited
+	exe := `C:\Program Files\Claude\Claude.exe`
+	f.queue("powershell", []byte(windowsProcLine("1234", exe)), nil) // initial check
+	f.queue("taskkill", nil, nil)                                    // graceful
+	f.queue("powershell", []byte(""), nil)                           // poll: exited
 
 	h, err := stopWindows(f.run, noSleep, "Claude")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !h.running || h.exePath == "" {
+	if !h.running || h.exePath != exe {
 		t.Fatalf("expected running=true with a captured exe path, got %+v", h)
 	}
 	if f.countCalls("taskkill") != 1 {
 		t.Fatalf("should not force-kill after a clean graceful quit")
+	}
+	// Killed by verified PID, never /IM - taskkill /IM matches by name
+	// case-insensitively on Windows, which would also hit the Claude Code
+	// CLI (claude.exe) if it happened to be running.
+	joined := strings.Join(f.calls[len(f.calls)-2].args, " ")
+	if !strings.Contains(joined, "/PID 1234") {
+		t.Fatalf("expected `taskkill /PID 1234`, got args %q", joined)
+	}
+	if strings.Contains(joined, "/IM") {
+		t.Fatalf("taskkill should never use /IM: %q", joined)
 	}
 }
 
@@ -234,11 +314,12 @@ func TestStopWindows_ForceKillNeeded(t *testing.T) {
 	withSinglePoll(t)
 	f := newFakeRunner()
 	exe := `C:\Program Files\Claude\Claude.exe`
-	f.queue("powershell", []byte(exe), nil) // initial
-	f.queue("taskkill", nil, nil)           // graceful
-	f.queue("powershell", []byte(exe), nil) // poll: still running
-	f.queue("taskkill", nil, nil)           // force
-	f.queue("powershell", []byte(""), nil)  // verify: gone
+	f.queue("powershell", []byte(windowsProcLine("1234", exe)), nil) // initial
+	f.queue("taskkill", nil, nil)                                    // graceful
+	f.queue("powershell", []byte(windowsProcLine("1234", exe)), nil) // poll: still running
+	f.queue("powershell", []byte(windowsProcLine("1234", exe)), nil) // re-check to get the PIDs to signal
+	f.queue("taskkill", nil, nil)                                    // force
+	f.queue("powershell", []byte(""), nil)                           // verify: gone
 
 	h, err := stopWindows(f.run, noSleep, "Claude")
 	if err != nil {
@@ -251,8 +332,28 @@ func TestStopWindows_ForceKillNeeded(t *testing.T) {
 		t.Fatalf("expected a graceful then a forced taskkill, got %d calls", f.countCalls("taskkill"))
 	}
 	lastArgs := f.calls[len(f.calls)-2].args // last taskkill call (verify poll is last overall)
-	if !strings.Contains(strings.Join(lastArgs, " "), "/F") {
-		t.Fatalf("second taskkill should be forceful, got args %v", lastArgs)
+	joined := strings.Join(lastArgs, " ")
+	if !strings.Contains(joined, "/F") || !strings.Contains(joined, "/PID 1234") {
+		t.Fatalf("second taskkill should force-kill the verified PID, got args %v", lastArgs)
+	}
+}
+
+// Desktop and the Claude Code CLI can share the same process name on
+// Windows (Get-Process/taskkill both match case-insensitively), but a CLI
+// session in a terminal has no top-level window of its own. If the probe
+// ever returns a process with no path (which windowsDesktopProcesses
+// shouldn't for a real GUI process, but guards the contract anyway), Stop
+// must refuse to proceed rather than relaunch nothing.
+func TestStopWindows_RefusesWithoutExePath(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("powershell", []byte(windowsProcLine("1234", "")), nil)
+
+	_, err := stopWindows(f.run, noSleep, "Claude")
+	if err == nil {
+		t.Fatalf("expected an error when no relaunch path was captured")
+	}
+	if f.countCalls("taskkill") != 0 {
+		t.Fatalf("should not terminate Desktop without a captured relaunch path")
 	}
 }
 
@@ -279,6 +380,39 @@ func TestStartWindows(t *testing.T) {
 	}
 }
 
+// windowsDesktopProcesses' own PowerShell probe must filter on
+// MainWindowHandle (what actually separates the GUI app from a CLI session
+// in a terminal) - this guards the command text itself, since the fake
+// runner can't exercise real PowerShell/Get-Process semantics.
+func TestWindowsDesktopProcesses_FiltersByMainWindowHandle(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("powershell", []byte(windowsProcLine("1234", `C:\Program Files\Claude\Claude.exe`)), nil)
+
+	if _, err := windowsDesktopProcesses(f.run, "Claude"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	joined := strings.Join(f.calls[0].args, " ")
+	if !strings.Contains(joined, "MainWindowHandle") {
+		t.Fatalf("expected the probe to filter on MainWindowHandle, got %q", joined)
+	}
+}
+
+func TestWindowsDesktopProcesses_ParsesMultipleLines(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("powershell", []byte(
+		windowsProcLine("1234", `C:\Program Files\Claude\Claude.exe`)+"\n"+
+			windowsProcLine("5678", `C:\Program Files\Claude\Claude.exe`),
+	), nil)
+
+	procs, err := windowsDesktopProcesses(f.run, "Claude")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(procs) != 2 || procs[0].pid != "1234" || procs[1].pid != "5678" {
+		t.Fatalf("procs = %+v, want pids [1234 5678]", procs)
+	}
+}
+
 // --- linux ---
 
 func TestStopLinux_NotRunning(t *testing.T) {
@@ -292,8 +426,8 @@ func TestStopLinux_NotRunning(t *testing.T) {
 	if h.running {
 		t.Fatalf("expected running=false")
 	}
-	if f.countCalls("pkill") != 0 {
-		t.Fatalf("should not attempt pkill when Desktop isn't running")
+	if f.countCalls("kill") != 0 {
+		t.Fatalf("should not attempt kill when Desktop isn't running")
 	}
 }
 
@@ -301,10 +435,10 @@ func TestStopLinux_GracefulQuitSucceeds(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil) // initial
 	f.queue("readlink", []byte("/usr/bin/claude-desktop\n"), nil)
-	f.queue("sh", []byte("claude-desktop\n--no-sandbox\n"), nil) // cmdline
-	f.queue("sh", []byte("DISPLAY=:1\nHOME=/home/user\n"), nil)  // environ
-	f.queue("pkill", nil, nil)                                   // SIGTERM
-	f.queue("ps", []byte(""), nil)                               // poll: exited
+	f.queue("cat", []byte("claude-desktop\x00--no-sandbox\x00"), nil) // cmdline
+	f.queue("cat", []byte("DISPLAY=:1\x00HOME=/home/user\x00"), nil)  // environ
+	f.queue("kill", nil, nil)                                         // SIGTERM
+	f.queue("ps", []byte(""), nil)                                    // poll: exited
 
 	h, err := stopLinux(f.run, noSleep, "claude-desktop")
 	if err != nil {
@@ -319,8 +453,35 @@ func TestStopLinux_GracefulQuitSucceeds(t *testing.T) {
 	if got := strings.Join(h.env, ","); got != "DISPLAY=:1,HOME=/home/user" {
 		t.Fatalf("env = %q, want [DISPLAY=:1 HOME=/home/user]", got)
 	}
-	if f.countCalls("pkill") != 1 {
+	if f.countCalls("kill") != 1 {
 		t.Fatalf("should not force-kill after a clean graceful quit")
+	}
+	joined := strings.Join(f.calls[len(f.calls)-2].args, " ")
+	if !strings.Contains(joined, "-TERM") || !strings.Contains(joined, "456") {
+		t.Fatalf("expected `kill -TERM 456`, got args %q", joined)
+	}
+	if strings.Contains(joined, "claude-desktop") {
+		t.Fatalf("kill should signal PIDs, not the process name: %q", joined)
+	}
+}
+
+// A literal newline embedded in a captured argument or environment value
+// (e.g. a multi-line exported value, or a Bash function definition carried
+// in the environment) must survive intact - splitting on NUL only, never on
+// newline, is what readProcNulList switched to for exactly this.
+func TestReadProcNulList_PreservesEmbeddedNewlines(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("cat", []byte("DESKTOP_VALUE=first\nsecond\x00OTHER=x\x00"), nil)
+
+	got := readProcNulList(f.run, "123", "environ")
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2: %q", len(got), got)
+	}
+	if got[0] != "DESKTOP_VALUE=first\nsecond" {
+		t.Fatalf("embedded newline was not preserved: %q", got[0])
+	}
+	if got[1] != "OTHER=x" {
+		t.Fatalf("got[1] = %q, want %q", got[1], "OTHER=x")
 	}
 }
 
@@ -328,21 +489,21 @@ func TestStopLinux_GracefulQuitSucceeds(t *testing.T) {
 // found live on jumpbox, after the args/env capture was added: Chromium
 // (which claude-desktop-unofficial is built on) scrubs its own envp after
 // startup for security, so /proc/<pid>/environ for the live Electron
-// process reads back as all-NUL - a list of empty lines once split, not an
-// error. Capturing that gave Start an "environment" with no real
-// variables, so DISPLAY was still missing on relaunch even with the fix in
-// place. The parent process (the wrapper script that launched it) doesn't
-// scrub its own environment, so procEnviron must fall back to it.
+// process reads back as all-NUL. Capturing that gave Start an "environment"
+// with no real variables, so DISPLAY was still missing on relaunch even
+// with the fix in place. The parent process (the wrapper script that
+// launched it) doesn't scrub its own environment, so procEnviron must fall
+// back to it.
 func TestStopLinux_FallsBackToParentEnvWhenScrubbed(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("ps", []byte(psLine("8450", "Sl", "claude-desktop")), nil) // initial
 	f.queue("readlink", []byte("/usr/lib/claude-desktop-unofficial/claude-desktop\n"), nil)
-	f.queue("sh", []byte("claude-desktop\n--no-sandbox\n"), nil)                                 // cmdline
-	f.queue("sh", []byte("\n\n\n"), nil)                                                         // environ: scrubbed, all blank
-	f.queue("ps", []byte("8351\n"), nil)                                                         // ppid lookup
-	f.queue("sh", []byte("DISPLAY=:1.0\nDBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-x\n"), nil) // parent's environ
-	f.queue("pkill", nil, nil)                                                                   // SIGTERM
-	f.queue("ps", []byte(""), nil)                                                               // poll: exited
+	f.queue("cat", []byte("claude-desktop\x00--no-sandbox\x00"), nil)                                 // cmdline
+	f.queue("cat", []byte("\x00\x00\x00"), nil)                                                       // environ: scrubbed, all blank
+	f.queue("ps", []byte("8351\n"), nil)                                                              // ppid lookup
+	f.queue("cat", []byte("DISPLAY=:1.0\x00DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-x\x00"), nil) // parent's environ
+	f.queue("kill", nil, nil)                                                                         // SIGTERM
+	f.queue("ps", []byte(""), nil)                                                                    // poll: exited
 
 	h, err := stopLinux(f.run, noSleep, "claude-desktop")
 	if err != nil {
@@ -358,11 +519,12 @@ func TestStopLinux_ForceKillNeeded(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil)
 	f.queue("readlink", []byte("/usr/bin/claude-desktop\n"), nil)
-	f.queue("sh", []byte("claude-desktop\n"), nil)                    // cmdline
-	f.queue("sh", []byte("DISPLAY=:1\n"), nil)                        // environ
-	f.queue("pkill", nil, nil)                                        // SIGTERM
+	f.queue("cat", []byte("claude-desktop\x00"), nil)                 // cmdline
+	f.queue("cat", []byte("DISPLAY=:1\x00"), nil)                     // environ
+	f.queue("kill", nil, nil)                                         // SIGTERM
 	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil) // poll: still running
-	f.queue("pkill", nil, nil)                                        // SIGKILL
+	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil) // re-check to get the PIDs to signal
+	f.queue("kill", nil, nil)                                         // SIGKILL
 	f.queue("ps", []byte(""), nil)                                    // verify: gone
 
 	h, err := stopLinux(f.run, noSleep, "claude-desktop")
@@ -372,8 +534,12 @@ func TestStopLinux_ForceKillNeeded(t *testing.T) {
 	if !h.running {
 		t.Fatalf("expected running=true")
 	}
-	if f.countCalls("pkill") != 2 {
-		t.Fatalf("expected SIGTERM then SIGKILL, got %d pkill calls", f.countCalls("pkill"))
+	if f.countCalls("kill") != 2 {
+		t.Fatalf("expected SIGTERM then SIGKILL, got %d kill calls", f.countCalls("kill"))
+	}
+	lastKillArgs := f.calls[len(f.calls)-2].args
+	if !strings.Contains(strings.Join(lastKillArgs, " "), "-9") {
+		t.Fatalf("second kill should be -9, got args %v", lastKillArgs)
 	}
 }
 
@@ -391,12 +557,13 @@ func TestStopLinux_IgnoresZombiesAfterForceKill(t *testing.T) {
 	zombie := psLine("1811", "Z", "claude-desktop")
 	f.queue("ps", []byte(live+"\n"+zombie), nil) // initial: live + stray zombies from earlier runs
 	f.queue("readlink", []byte("/usr/lib/claude-desktop-unofficial/claude-desktop\n"), nil)
-	f.queue("sh", []byte("claude-desktop\n"), nil) // cmdline
-	f.queue("sh", []byte("DISPLAY=:1\n"), nil)     // environ
-	f.queue("pkill", nil, nil)                     // SIGTERM
-	f.queue("ps", []byte(live+"\n"+zombie), nil)   // poll: live one hasn't exited yet
-	f.queue("pkill", nil, nil)                     // SIGKILL
-	f.queue("ps", []byte(zombie), nil)             // verify: live one is dead, zombie lingers forever
+	f.queue("cat", []byte("claude-desktop\x00"), nil) // cmdline
+	f.queue("cat", []byte("DISPLAY=:1\x00"), nil)     // environ
+	f.queue("kill", nil, nil)                         // SIGTERM
+	f.queue("ps", []byte(live+"\n"+zombie), nil)      // poll: live one hasn't exited yet
+	f.queue("ps", []byte(live+"\n"+zombie), nil)      // re-check to get the PIDs to signal
+	f.queue("kill", nil, nil)                         // SIGKILL
+	f.queue("ps", []byte(zombie), nil)                // verify: live one is dead, zombie lingers forever
 
 	h, err := stopLinux(f.run, noSleep, "claude-desktop")
 	if err != nil {
@@ -404,6 +571,9 @@ func TestStopLinux_IgnoresZombiesAfterForceKill(t *testing.T) {
 	}
 	if !h.running {
 		t.Fatalf("expected running=true")
+	}
+	if f.countCalls("kill") != 2 {
+		t.Fatalf("expected SIGTERM then SIGKILL, got %d kill calls", f.countCalls("kill"))
 	}
 }
 
@@ -418,9 +588,9 @@ func TestStopLinux_PicksLivePIDNotZombieForExePath(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("ps", []byte(zombie+"\n"+live), nil)
 	f.queue("readlink", []byte("/usr/lib/claude-desktop-unofficial/claude-desktop\n"), nil)
-	f.queue("sh", []byte("claude-desktop\n"), nil)
-	f.queue("sh", []byte("DISPLAY=:1\n"), nil)
-	f.queue("pkill", nil, nil)
+	f.queue("cat", []byte("claude-desktop\x00"), nil)
+	f.queue("cat", []byte("DISPLAY=:1\x00"), nil)
+	f.queue("kill", nil, nil)
 	f.queue("ps", []byte(""), nil)
 
 	h, err := stopLinux(f.run, noSleep, "claude-desktop")
@@ -433,6 +603,23 @@ func TestStopLinux_PicksLivePIDNotZombieForExePath(t *testing.T) {
 	}
 	if h.exePath == "" {
 		t.Fatalf("expected a resolved exe path")
+	}
+}
+
+// If the relaunch path can't be resolved at all, Stop must refuse to
+// terminate Desktop - doing so anyway would leave the user without their
+// app even after a successful sync, since Start would always fail.
+func TestStopLinux_RefusesWithoutExePath(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil)
+	f.queue("readlink", nil, fmt.Errorf("permission denied"))
+
+	_, err := stopLinux(f.run, noSleep, "claude-desktop")
+	if err == nil {
+		t.Fatalf("expected an error when no relaunch path was captured")
+	}
+	if f.countCalls("kill") != 0 {
+		t.Fatalf("should not terminate Desktop without a captured relaunch path")
 	}
 }
 
