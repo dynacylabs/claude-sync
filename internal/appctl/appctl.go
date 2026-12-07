@@ -399,7 +399,13 @@ func stopWindows(run CommandRunner, sleep func(time.Duration), name string) (*Ha
 			return handle, fmt.Errorf("could not verify whether %s exited: %w", name, err)
 		}
 		if len(remaining) > 0 {
-			_, _ = run("taskkill", append(windowsKillArgs(remaining), "/F", "/T")...)
+			// Never /T: it recursively terminates every descendant of the
+			// verified PIDs too, bypassing the ProductName filtering those
+			// PIDs were selected with in the first place. A Claude Code
+			// CLI session launched beneath Desktop (or claude-sync itself,
+			// in some exotic invocation) could otherwise be killed even
+			// though it was never one of the verified processes.
+			_, _ = run("taskkill", append(windowsKillArgs(remaining), "/F")...)
 			// A forceful taskkill doesn't guarantee the process is gone by
 			// the time it returns - poll instead of trusting one
 			// immediate snapshot.
@@ -474,9 +480,19 @@ type windowsProcess struct {
 //     stopWindows see an empty set and conclude Desktop isn't running
 //     while it still is. throw (caught by runPowerShell's wrapper, which
 //     turns it into a real Go error) fails the whole probe instead.
+//   - Get-Process with no -IncludeUserName lists every login session on
+//     the machine, not just the caller's - restricted via $_.SessionId so
+//     another logged-in user's Desktop is never inspected or signaled.
 func windowsDesktopProcesses(run CommandRunner, name string) ([]windowsProcess, error) {
 	psCmd := fmt.Sprintf(
-		`Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq '%s' } | ForEach-Object { if (-not $_.Path) { throw "cannot read executable path for PID $($_.Id)" }; $product = (Get-Item -LiteralPath $_.Path -ErrorAction Stop).VersionInfo.ProductName; if ($product -ne 'Claude Code') { "$($_.Id)`+"`t"+`$($_.Path)" } }`,
+		// $mySession restricts discovery to the caller's own login
+		// session: Get-Process with no -IncludeUserName otherwise returns
+		// every session's processes on a multi-user machine, so another
+		// logged-in user's Desktop could fail this inspection (aborting
+		// this user's sync) or, with sufficient privileges, get its PID
+		// signaled - closing that user's app without anything in their
+		// session able to relaunch it.
+		`$mySession = (Get-Process -Id $PID).SessionId; Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq '%s' -and $_.SessionId -eq $mySession } | ForEach-Object { if (-not $_.Path) { throw "cannot read executable path for PID $($_.Id)" }; $product = (Get-Item -LiteralPath $_.Path -ErrorAction Stop).VersionInfo.ProductName; if ($product -ne 'Claude Code') { "$($_.Id)`+"`t"+`$($_.Path)" } }`,
 		strings.ReplaceAll(name, "'", "''"),
 	)
 	out, err := runPowerShell(run, psCmd)

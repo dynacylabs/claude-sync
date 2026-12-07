@@ -476,6 +476,13 @@ func TestStopWindows_ForceKillNeeded(t *testing.T) {
 	if !strings.Contains(joined, "/F") || !strings.Contains(joined, "/PID 1234") {
 		t.Fatalf("second taskkill should force-kill the verified PID, got args %v", lastArgs)
 	}
+	// /T recursively terminates every descendant of the verified PIDs too,
+	// bypassing the ProductName filtering those PIDs were selected with -
+	// a CLI session (or claude-sync itself) running beneath Desktop could
+	// be killed even though it was never one of the verified processes.
+	if strings.Contains(joined, "/T") {
+		t.Fatalf("taskkill must never use /T, got args %v", lastArgs)
+	}
 }
 
 // Desktop and the Claude Code CLI can share the same process name on
@@ -604,6 +611,24 @@ func TestWindowsDesktopProcesses_FailsClosedOnUnreadableProcess(t *testing.T) {
 
 	if _, err := windowsDesktopProcesses(f.run, "Claude"); err == nil {
 		t.Fatalf("expected an error instead of silently returning an empty/partial result")
+	}
+}
+
+// Get-Process with no -IncludeUserName lists every login session on a
+// multi-user machine, not just the caller's - another logged-in user's
+// Desktop must never be inspected or signaled from here. The fake runner
+// can't exercise real multi-session semantics, so this guards the script
+// text itself against reintroducing an unrestricted Get-Process call.
+func TestWindowsDesktopProcesses_RestrictsToCallersSession(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("powershell", []byte(windowsProcLine("1234", `C:\Program Files\Claude\Claude.exe`)), nil)
+
+	if _, err := windowsDesktopProcesses(f.run, "Claude"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	script := decodedPowerShellScript(t, f.calls[0].args)
+	if !strings.Contains(script, "SessionId") {
+		t.Fatalf("expected the probe to restrict matches to the caller's own SessionId, got %q", script)
 	}
 }
 
