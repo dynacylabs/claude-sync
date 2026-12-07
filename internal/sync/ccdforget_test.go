@@ -117,6 +117,114 @@ func TestForgetCCDSession_LeavesOtherRecordsAlone(t *testing.T) {
 	}
 }
 
+// Forgetting a record must remove every copy on this machine, not just the
+// LWW-deduped winner ccdLocalRecords would pick — a stale loser left behind
+// by an old reinstall could otherwise resurrect the record on a later push.
+func TestForgetCCDSession_RemovesEveryInstallDirCopy(t *testing.T) {
+	store := newMockStorage()
+	machine, ccdDir := newCCDMachine(t, store, "install-aaa")
+	ctx := context.Background()
+
+	if err := os.MkdirAll(filepath.Join(ccdDir, "install-zzz", testOrg), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeCCDRecord(t, ccdDir, "install-aaa", "local_abc.json", ccdRecord("local_abc", "newest", 2000))
+	writeCCDRecord(t, ccdDir, "install-zzz", "local_abc.json", ccdRecord("local_abc", "stale", 1000))
+
+	result, err := machine.syncer.ForgetCCDSession(ctx, "local_abc")
+	if err != nil {
+		t.Fatalf("ForgetCCDSession: %v", err)
+	}
+	if len(result.RemovedLocalPaths) != 2 {
+		t.Errorf("RemovedLocalPaths = %v, want both install-dir copies removed", result.RemovedLocalPaths)
+	}
+	if got := readCCDRecordIfExists(ccdDir, "install-aaa", "local_abc.json"); got != "" {
+		t.Errorf("winning copy still present: %s", got)
+	}
+	if got := readCCDRecordIfExists(ccdDir, "install-zzz", "local_abc.json"); got != "" {
+		t.Errorf("stale install-dir copy still present: %s", got)
+	}
+}
+
+// Forgetting a record on one machine must propagate to another machine that
+// already pulled a copy before the forget happened: its next push must
+// delete its own stale local copy instead of resurrecting the record in the
+// bucket.
+func TestForgetCCDSession_PropagatesToMachineWithExistingLocalCopy(t *testing.T) {
+	store := newMockStorage()
+	owner, ccdOwner := newCCDMachine(t, store, "install-aaa")
+	other, ccdOther := newCCDMachine(t, store, "install-bbb")
+	ctx := context.Background()
+
+	writeCCDRecord(t, ccdOwner, "install-aaa", "local_abc.json", ccdRecord("local_abc", "Prod cutover", 1000))
+	writeFile(t, owner.claudeDir, "CLAUDE.md", "# a")
+	if _, err := owner.syncer.Push(ctx); err != nil {
+		t.Fatalf("owner push: %v", err)
+	}
+
+	writeFile(t, other.claudeDir, "CLAUDE.md", "# b")
+	if _, err := other.syncer.Pull(ctx); err != nil {
+		t.Fatalf("other pull: %v", err)
+	}
+	if got := readCCDRecordIfExists(ccdOther, "install-bbb", "local_abc.json"); got == "" {
+		t.Fatal("test setup is wrong: other machine never received the record")
+	}
+
+	if _, err := owner.syncer.ForgetCCDSession(ctx, "local_abc"); err != nil {
+		t.Fatalf("ForgetCCDSession: %v", err)
+	}
+
+	// The other machine hasn't synced since the forget, so its stale local
+	// copy is still sitting there — this is the gap a tombstone has to close.
+	if got := readCCDRecordIfExists(ccdOther, "install-bbb", "local_abc.json"); got == "" {
+		t.Fatal("test setup is wrong: local copy should still exist before the other machine syncs again")
+	}
+
+	if _, err := other.syncer.Push(ctx); err != nil {
+		t.Fatalf("other push: %v", err)
+	}
+
+	if got := readCCDRecordIfExists(ccdOther, "install-bbb", "local_abc.json"); got != "" {
+		t.Errorf("stale local copy was not cleaned up after the forget propagated: %s", got)
+	}
+	if _, err := store.Head(ctx, CCDSessionsPrefix+testOrg+"/local_abc.json"); err == nil {
+		t.Error("the forgotten record was resurrected in the bucket")
+	}
+}
+
+// Same propagation, but via the other machine pulling instead of pushing —
+// pull must also notice the tombstone and clean up its own local copy, even
+// though the remote object is already gone by the time it looks.
+func TestForgetCCDSession_PropagatesOnPullToo(t *testing.T) {
+	store := newMockStorage()
+	owner, ccdOwner := newCCDMachine(t, store, "install-aaa")
+	other, ccdOther := newCCDMachine(t, store, "install-bbb")
+	ctx := context.Background()
+
+	writeCCDRecord(t, ccdOwner, "install-aaa", "local_abc.json", ccdRecord("local_abc", "Prod cutover", 1000))
+	writeFile(t, owner.claudeDir, "CLAUDE.md", "# a")
+	if _, err := owner.syncer.Push(ctx); err != nil {
+		t.Fatalf("owner push: %v", err)
+	}
+
+	writeFile(t, other.claudeDir, "CLAUDE.md", "# b")
+	if _, err := other.syncer.Pull(ctx); err != nil {
+		t.Fatalf("other pull: %v", err)
+	}
+
+	if _, err := owner.syncer.ForgetCCDSession(ctx, "local_abc"); err != nil {
+		t.Fatalf("ForgetCCDSession: %v", err)
+	}
+
+	if _, err := other.syncer.Pull(ctx); err != nil {
+		t.Fatalf("other pull after forget: %v", err)
+	}
+
+	if got := readCCDRecordIfExists(ccdOther, "install-bbb", "local_abc.json"); got != "" {
+		t.Errorf("stale local copy was not cleaned up by pull after the forget propagated: %s", got)
+	}
+}
+
 func TestForgetCCDSession_EmptyIDIsError(t *testing.T) {
 	store := newMockStorage()
 	machine, _ := newCCDMachine(t, store, "install-aaa")

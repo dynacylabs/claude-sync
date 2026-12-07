@@ -2,7 +2,6 @@ package sync
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -17,38 +16,39 @@ type ForgetCCDSessionResult struct {
 // ccdRecordMatches reports whether a session record's own sessionId or
 // cliSessionId equals id.
 func ccdRecordMatches(data []byte, id string) bool {
-	var m struct {
-		SessionID    string `json:"sessionId"`
-		CLISessionID string `json:"cliSessionId"`
-	}
-	if json.Unmarshal(data, &m) != nil {
-		return false
-	}
-	return m.SessionID == id || m.CLISessionID == id
+	sessionID, cliSessionID := ccdRecordSessionIDs(data)
+	return sessionID == id || cliSessionID == id
 }
 
 // ForgetCCDSession permanently removes every Desktop session pointer record
 // matching id — either a record's own sessionId (e.g. "local_<uuid>") or its
-// cliSessionId — both locally (this machine's session store) and from
-// remote. id must match exactly; there is no partial or fuzzy matching, so a
-// caller can't accidentally forget more than one unrelated record.
+// cliSessionId — locally (every install directory in this machine's own
+// session store, not just the LWW-deduped copy), from remote, and from every
+// other machine that syncs this bucket: a tombstone recorded here (see
+// CCDTombstonesPrefix) makes every other machine's next push delete its own
+// stale local copy instead of re-uploading it, and every pull delete a
+// resurrected remote copy instead of re-materializing it. id must match
+// exactly; there is no partial or fuzzy matching, so a caller can't
+// accidentally forget more than one unrelated record.
 //
-// CCD records are deliberately "only grows" (see pushCCDSessions /
-// pullCCDSessions): a normal push or pull never deletes one just because a
+// CCD records are deliberately "only grows" through ordinary push/pull (see
+// pushCCDSessions / pullCCDSessions): neither deletes one just because a
 // local copy disappeared, precisely so a session doesn't vanish from a
 // device's sidebar just because another device's file briefly went missing.
 // That means a genuinely broken record — an orphaned fork with no
 // cliSessionId, a duplicate left over from before a project moved, or
-// anything else you actually want gone — has no way to leave the bucket on
-// its own. This is the explicit, opt-in escape hatch for that. It does not
-// touch the underlying conversation transcript under ~/.claude/projects,
-// only the Desktop-visible pointer; the transcript has its own deletion path
-// (delete the local file, then push).
+// anything else you actually want gone — needs this explicit, opt-in escape
+// hatch instead. It does not touch the underlying conversation transcript
+// under ~/.claude/projects, only the Desktop-visible pointer; the transcript
+// has its own deletion path (delete the local file, then push).
 func (s *Syncer) ForgetCCDSession(ctx context.Context, id string) (*ForgetCCDSessionResult, error) {
 	result := &ForgetCCDSessionResult{}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, fmt.Errorf("session id required")
+	}
+	if !ccdSafeSegment(id) {
+		return nil, fmt.Errorf("invalid session id %q", id)
 	}
 
 	// Remote: list every record under the prefix and match by content, since
@@ -81,13 +81,13 @@ func (s *Syncer) ForgetCCDSession(ctx context.Context, id string) (*ForgetCCDSes
 		result.RemovedRemoteKeys = toDelete
 	}
 
-	// Local: every install/org directory in this machine's own store.
-	// ccdLocalRecords collapses duplicates across install dirs (reinstalls)
-	// to the LWW winner, so a stale loser in another install dir is not
-	// covered here — a rare case, left for a future pass if it matters.
+	// Local: every install/org directory in this machine's own store, not
+	// just the LWW-deduped winner — a stale loser left behind by an old
+	// reinstall must also go, or a later push could select it and
+	// resurrect the record.
 	if ccdDir := s.ccdSessionsDir(); ccdDir != "" {
-		if records, err := ccdLocalRecords(ccdDir); err == nil {
-			for _, path := range records {
+		if paths, err := ccdAllLocalRecordPaths(ccdDir); err == nil {
+			for _, path := range paths {
 				raw, err := os.ReadFile(path)
 				if err != nil {
 					continue
@@ -99,6 +99,13 @@ func (s *Syncer) ForgetCCDSession(ctx context.Context, id string) (*ForgetCCDSes
 				}
 			}
 		}
+	}
+
+	// Tombstone: without this, a copy on another machine that this device's
+	// bucket access can't see right now — or one pushed again before that
+	// machine ever pulls this deletion — would simply recreate the record.
+	if err := s.uploadEncoded(ctx, CCDTombstonesPrefix+id, []byte("{}")); err != nil {
+		return result, fmt.Errorf("failed to record tombstone: %w", err)
 	}
 
 	if err := s.state.Save(); err != nil {
