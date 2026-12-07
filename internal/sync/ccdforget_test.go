@@ -332,6 +332,45 @@ func TestPushFailsClosedWhenTombstoneListingFails(t *testing.T) {
 	}
 }
 
+// deleteBatchFailingStorage fails DeleteBatch unconditionally, simulating a
+// remote-delete failure partway through ForgetCCDSession.
+type deleteBatchFailingStorage struct {
+	*mockStorage
+}
+
+func (d *deleteBatchFailingStorage) DeleteBatch(ctx context.Context, keys []string) error {
+	return fmt.Errorf("simulated transient delete failure")
+}
+
+// If the remote delete fails after the tombstone is already published, the
+// tombstone must still be in place — a later push from any machine (this
+// one included, once it retries) still can't resurrect the record, even
+// though this call's own remote/local cleanup didn't fully complete.
+func TestForgetCCDSession_TombstonePublishedBeforeDeleteFailure(t *testing.T) {
+	store := newMockStorage()
+	machine, ccdDir := newCCDMachine(t, store, "install-aaa")
+	ctx := context.Background()
+
+	writeCCDRecord(t, ccdDir, "install-aaa", "local_abc.json", ccdRecord("local_abc", "Prod cutover", 1000))
+	writeFile(t, machine.claudeDir, "CLAUDE.md", "# a")
+	if _, err := machine.syncer.Push(ctx); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	machine.syncer.storage = &deleteBatchFailingStorage{mockStorage: store}
+	if _, err := machine.syncer.ForgetCCDSession(ctx, "local_abc"); err == nil {
+		t.Fatal("expected the simulated delete failure to propagate")
+	}
+
+	tombstoned, err := machine.syncer.ccdTombstonedIDs(ctx)
+	if err != nil {
+		t.Fatalf("ccdTombstonedIDs: %v", err)
+	}
+	if !tombstoned["local_abc"] {
+		t.Error("tombstone was not published before the failed delete — a later push could still resurrect this record")
+	}
+}
+
 func TestForgetCCDSession_EmptyIDIsError(t *testing.T) {
 	store := newMockStorage()
 	machine, _ := newCCDMachine(t, store, "install-aaa")

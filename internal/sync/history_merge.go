@@ -35,7 +35,7 @@ func MergeHistoryPayloads(local, remote []byte) (merged []byte, addedLines [][]b
 	seen := make(map[promptSig][]int64)
 	rawCount := make(map[string]int)
 
-	err = forEachLine(bytes.NewReader(local), func(line []byte) {
+	err = forEachLineStrict(bytes.NewReader(local), func(line []byte) {
 		rawCount[string(line)]++
 		var entry HistoryEntry
 		if json.Unmarshal(line, &entry) != nil || entry.Display == "" {
@@ -48,7 +48,7 @@ func MergeHistoryPayloads(local, remote []byte) (merged []byte, addedLines [][]b
 		return nil, nil, fmt.Errorf("parsing local history: %w", err)
 	}
 
-	err = forEachLine(bytes.NewReader(remote), func(line []byte) {
+	err = forEachLineStrict(bytes.NewReader(remote), func(line []byte) {
 		if rawCount[string(line)] > 0 {
 			rawCount[string(line)]--
 			return

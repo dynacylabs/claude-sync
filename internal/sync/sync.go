@@ -37,13 +37,18 @@ const largeObjectThreshold = 50 * 1024 * 1024 // 50MB
 // largeObjectConcurrency caps how many large objects (see
 // largeObjectThreshold) this process downloads or uploads at once,
 // independent of defaultWorkers. Streaming (see downloadDecrypted) bounds
-// any single fetch to roughly one copy of the object's plaintext, but
-// defaultWorkers lets up to 10 run at once — a bucket holding several
-// multi-gigabyte transcripts could otherwise drive ~10x maxDecompressedSize
-// of simultaneous allocations and OOM the process. Small files are far more
-// common and are not worth serializing, so only objects at or above the
-// threshold acquire this separate, much smaller semaphore.
-const largeObjectConcurrency = 2
+// a single download to roughly one copy of the object's plaintext, but
+// uploadFile isn't fully streaming: it can hold the on-disk read, the
+// path-normalized form, the gzip output and the encrypted output alive at
+// once, several times the object's size. defaultWorkers letting up to 10
+// of either run at once could otherwise drive many times
+// maxDecompressedSize of simultaneous allocations and OOM the process.
+// Kept at 1 (not just "much smaller than defaultWorkers") so the worst
+// case for either direction is bounded by a single object's own multiplier
+// rather than that multiplier times a larger concurrency count. Small
+// files are far more common and are not worth serializing, so only
+// objects at or above the threshold acquire this separate semaphore.
+const largeObjectConcurrency = 1
 
 // largeObjectSem is package-level rather than a Syncer field: a single
 // claude-sync invocation only ever runs one push or pull at a time, so a
@@ -51,6 +56,19 @@ const largeObjectConcurrency = 2
 // through every Syncer constructor (including the raw struct literals tests
 // use).
 var largeObjectSem = make(chan struct{}, largeObjectConcurrency)
+
+// pullSizeEstimateFactor conservatively estimates a remote object's
+// decompressed size from its compressed size, for deciding whether pull's
+// large-object gate applies. task.remoteObj.Size is the encrypted,
+// gzip-compressed size, not the plaintext size downloadDecrypted actually
+// materializes - gating on it directly would let a highly compressible
+// multi-gigabyte transcript bypass the cap entirely. Real JSON/text
+// content (everything this tool ever syncs) compresses at most ~10x in
+// practice; this leaves a wide margin without trying to bound a
+// pathologically crafted input, which isn't this tool's threat model
+// (every object here was written by claude-sync itself, to the user's own
+// bucket).
+const pullSizeEstimateFactor = 20
 
 // withLargeObjectLimit runs fn, first acquiring a slot in largeObjectSem when
 // size is at or above largeObjectThreshold. Smaller objects run ungated, so
@@ -562,7 +580,7 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 					}
 				}
 
-				err := withLargeObjectLimit(task.remoteObj.Size, func() error {
+				err := withLargeObjectLimit(task.remoteObj.Size*pullSizeEstimateFactor, func() error {
 					return s.downloadFile(ctx, task.localPath, task.remoteObj.Key, mtime)
 				})
 				if err != nil {
