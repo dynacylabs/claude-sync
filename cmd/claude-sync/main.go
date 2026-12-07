@@ -1028,6 +1028,16 @@ func withDesktopRestart(cfg *config.Config, restart bool, fn func() error) error
 		// force-kill attempt - proceeding anyway would sync while it's
 		// still reading/writing the very files this flag exists to
 		// protect, so abort instead of just warning and continuing.
+		// appctl.Stop can still return a usable handle alongside the
+		// error (e.g. the kill signal was sent but a later check to
+		// confirm it couldn't run) - attempt to restore Desktop before
+		// propagating the error rather than leaving the user without
+		// their app on top of the aborted sync.
+		if handle != nil {
+			if startErr := handle.Start(); startErr != nil {
+				printWarning("Could not restart Claude Desktop: " + startErr.Error())
+			}
+		}
 		return fmt.Errorf("could not stop Claude Desktop, aborting: %w", stopErr)
 	}
 
@@ -2422,14 +2432,20 @@ func handleFirstPullWithExistingFiles(ctx context.Context, cfg *config.Config, s
 
 	switch choice {
 	case 0:
-		// Backup and proceed
-		backupDir, err := createBackup(syncer.SyncPaths())
-		if err != nil {
-			return fmt.Errorf("failed to create backup: %w", err)
-		}
-		printSuccess("Backup created: " + backupDir)
-		fmt.Println()
-		return withDesktopRestart(cfg, restartDesktop, func() error { return executePull(ctx, syncer) })
+		// Backup and proceed. The backup itself reads these same local
+		// files, so it needs Desktop stopped first too - otherwise
+		// --restart-desktop still leaves a window where Desktop can cause
+		// a sharing violation, or the backup can capture a partial
+		// mid-write session file, during the backup step alone.
+		return withDesktopRestart(cfg, restartDesktop, func() error {
+			backupDir, err := createBackup(syncer.SyncPaths())
+			if err != nil {
+				return fmt.Errorf("failed to create backup: %w", err)
+			}
+			printSuccess("Backup created: " + backupDir)
+			fmt.Println()
+			return executePull(ctx, syncer)
+		})
 
 	case 1:
 		// Proceed without backup
