@@ -324,6 +324,35 @@ func TestStopLinux_GracefulQuitSucceeds(t *testing.T) {
 	}
 }
 
+// TestStopLinux_FallsBackToParentEnvWhenScrubbed reproduces the second bug
+// found live on jumpbox, after the args/env capture was added: Chromium
+// (which claude-desktop-unofficial is built on) scrubs its own envp after
+// startup for security, so /proc/<pid>/environ for the live Electron
+// process reads back as all-NUL - a list of empty lines once split, not an
+// error. Capturing that gave Start an "environment" with no real
+// variables, so DISPLAY was still missing on relaunch even with the fix in
+// place. The parent process (the wrapper script that launched it) doesn't
+// scrub its own environment, so procEnviron must fall back to it.
+func TestStopLinux_FallsBackToParentEnvWhenScrubbed(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLine("8450", "Sl", "claude-desktop")), nil) // initial
+	f.queue("readlink", []byte("/usr/lib/claude-desktop-unofficial/claude-desktop\n"), nil)
+	f.queue("sh", []byte("claude-desktop\n--no-sandbox\n"), nil)                                 // cmdline
+	f.queue("sh", []byte("\n\n\n"), nil)                                                         // environ: scrubbed, all blank
+	f.queue("ps", []byte("8351\n"), nil)                                                         // ppid lookup
+	f.queue("sh", []byte("DISPLAY=:1.0\nDBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-x\n"), nil) // parent's environ
+	f.queue("pkill", nil, nil)                                                                   // SIGTERM
+	f.queue("ps", []byte(""), nil)                                                               // poll: exited
+
+	h, err := stopLinux(f.run, noSleep, "claude-desktop")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := strings.Join(h.env, ","); got != "DISPLAY=:1.0,DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-x" {
+		t.Fatalf("env = %q, want the parent's environment since the live process's own was scrubbed", got)
+	}
+}
+
 func TestStopLinux_ForceKillNeeded(t *testing.T) {
 	withSinglePoll(t)
 	f := newFakeRunner()
