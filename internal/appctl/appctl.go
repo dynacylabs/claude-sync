@@ -4,8 +4,10 @@
 package appctl
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -43,8 +45,22 @@ type CommandRunner func(name string, args ...string) ([]byte, error)
 // (e.g. a plain, non-graphical SSH session).
 type Launcher func(path string, args []string, env []string) error
 
+// TimeoutRunner is CommandRunner's bounded counterpart: it kills the command
+// if it hasn't finished within timeout instead of waiting indefinitely.
+// Used for the one external call (macOS's osascript "quit" Apple Event)
+// that can itself block far longer than this package's own grace period if
+// the target app is unresponsive - its own default Apple Event timeout is
+// much longer than ours.
+type TimeoutRunner func(timeout time.Duration, name string, args ...string) ([]byte, error)
+
 func realRunner(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).CombinedOutput()
+}
+
+func realTimeoutRunner(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
 
 func realLauncher(path string, args []string, env []string) error {
@@ -83,7 +99,7 @@ type Handle struct {
 // config's desktop_process_name). If Desktop was not running, Stop is a
 // no-op, not an error.
 func Stop(processName string) (*Handle, error) {
-	return stop(realRunner, sleepReal, processName)
+	return stop(realRunner, realTimeoutRunner, sleepReal, processName)
 }
 
 // Start relaunches Claude Desktop using what Stop captured. Calling Start
@@ -97,14 +113,14 @@ func (h *Handle) Start() error {
 
 func sleepReal(d time.Duration) { time.Sleep(d) }
 
-func stop(run CommandRunner, sleep func(time.Duration), processName string) (*Handle, error) {
+func stop(run CommandRunner, runBounded TimeoutRunner, sleep func(time.Duration), processName string) (*Handle, error) {
 	if processName == "" {
 		processName = defaultProcessName(runtime.GOOS)
 	}
 
 	switch runtime.GOOS {
 	case "darwin":
-		return stopDarwin(run, sleep, processName)
+		return stopDarwin(run, runBounded, sleep, processName)
 	case "windows":
 		return stopWindows(run, sleep, processName)
 	default:
@@ -141,7 +157,7 @@ func waitForExit(sleep func(time.Duration), isGone func() (bool, error)) bool {
 
 // --- darwin ---
 
-func stopDarwin(run CommandRunner, sleep func(time.Duration), name string) (*Handle, error) {
+func stopDarwin(run CommandRunner, runBounded TimeoutRunner, sleep func(time.Duration), name string) (*Handle, error) {
 	pids, err := livePIDs(run, name)
 	if err != nil {
 		return nil, err
@@ -151,21 +167,36 @@ func stopDarwin(run CommandRunner, sleep func(time.Duration), name string) (*Han
 	}
 
 	// Graceful quit first, so Desktop closes its session files cleanly
-	// rather than being cut off mid-write.
-	_, _ = run("osascript", "-e", fmt.Sprintf(`tell application "%s" to quit`, name))
+	// rather than being cut off mid-write. Bounded by gracePeriod: an Apple
+	// Event to an unresponsive app can itself block far longer than that
+	// (its own default timeout is much longer than ours), which would
+	// otherwise starve the polling/force-kill fallback below of the
+	// ~gracePeriod it's promised to run within.
+	_, _ = runBounded(gracePeriod, "osascript", "-e", fmt.Sprintf(`tell application "%s" to quit`, name))
 
 	exited := waitForExit(sleep, func() (bool, error) {
 		p, err := livePIDs(run, name)
 		return len(p) == 0, err
 	})
 	if !exited {
-		_, _ = run("pkill", "-9", "-x", name)
 		remaining, err := livePIDs(run, name)
 		if err != nil {
 			return nil, err
 		}
 		if len(remaining) > 0 {
-			return nil, fmt.Errorf("%s is still running after a force-kill attempt", name)
+			// Signal the exact PIDs already identified by name+state,
+			// never pkill/pgrep's own name matching: -x only requires a
+			// full-string match, it doesn't escape regex metacharacters
+			// in name, so a configured override like "claude.desktop"
+			// would also match an unrelated "claudeXdesktop" process.
+			_, _ = run("kill", append([]string{"-9"}, remaining...)...)
+			remaining, err = livePIDs(run, name)
+			if err != nil {
+				return nil, err
+			}
+			if len(remaining) > 0 {
+				return nil, fmt.Errorf("%s is still running after a force-kill attempt", name)
+			}
 		}
 	}
 
@@ -184,7 +215,12 @@ func startDarwin(run CommandRunner, h *Handle) error {
 // be signaled or relaunched. Without this filter, one stray zombie makes
 // Stop wrongly conclude Desktop never exited even after a successful kill.
 func livePIDs(run CommandRunner, name string) ([]string, error) {
-	out, err := run("ps", "-eo", "pid,stat,comm")
+	// -ww: don't truncate the comm column to terminal width. On Linux comm
+	// is already the bare process name (and typically short), but on macOS
+	// ps reports comm as the full executable path (e.g.
+	// "/Applications/Claude.app/Contents/MacOS/Claude"), which -ww keeps
+	// intact so the basename comparison below sees the whole thing.
+	out, err := run("ps", "-eo", "pid,stat,comm", "-ww")
 	if err != nil {
 		return nil, fmt.Errorf("checking for running %s: %w", name, err)
 	}
@@ -195,7 +231,10 @@ func livePIDs(run CommandRunner, name string) ([]string, error) {
 			continue
 		}
 		pid, stat, comm := fields[0], fields[1], fields[2]
-		if comm != name || strings.ContainsRune(stat, 'Z') {
+		// filepath.Base is a no-op on an already-bare name (the common
+		// Linux case), so this is safe unconditionally rather than
+		// branching on GOOS.
+		if filepath.Base(comm) != name || strings.ContainsRune(stat, 'Z') {
 			continue
 		}
 		pids = append(pids, pid)
@@ -206,28 +245,41 @@ func livePIDs(run CommandRunner, name string) ([]string, error) {
 // --- windows ---
 
 func stopWindows(run CommandRunner, sleep func(time.Duration), name string) (*Handle, error) {
-	exePath, err := windowsProcessPath(run, name)
+	procs, err := windowsDesktopProcesses(run, name)
 	if err != nil {
 		return nil, err
 	}
-	if exePath == "" {
+	if len(procs) == 0 {
 		return &Handle{running: false}, nil
 	}
+	exePath := procs[0].path
+	if exePath == "" {
+		// Without a relaunch path there's no way for Start to bring the
+		// app back - refuse to stop it rather than leave the user without
+		// their app even after a successful sync.
+		return nil, fmt.Errorf("could not determine the relaunch path for %s, refusing to stop it", name)
+	}
 
-	_, _ = run("taskkill", "/IM", name+".exe")
+	_, _ = run("taskkill", windowsKillArgs(procs)...)
 
 	exited := waitForExit(sleep, func() (bool, error) {
-		p, err := windowsProcessPath(run, name)
-		return p == "", err
+		p, err := windowsDesktopProcesses(run, name)
+		return len(p) == 0, err
 	})
 	if !exited {
-		_, _ = run("taskkill", "/IM", name+".exe", "/F", "/T")
-		stillPath, err := windowsProcessPath(run, name)
+		remaining, err := windowsDesktopProcesses(run, name)
 		if err != nil {
 			return nil, err
 		}
-		if stillPath != "" {
-			return nil, fmt.Errorf("%s.exe is still running after a force-kill attempt", name)
+		if len(remaining) > 0 {
+			_, _ = run("taskkill", append(windowsKillArgs(remaining), "/F", "/T")...)
+			remaining, err = windowsDesktopProcesses(run, name)
+			if err != nil {
+				return nil, err
+			}
+			if len(remaining) > 0 {
+				return nil, fmt.Errorf("%s.exe is still running after a force-kill attempt", name)
+			}
 		}
 	}
 
@@ -243,18 +295,62 @@ func startWindows(run CommandRunner, h *Handle) error {
 	return err
 }
 
-// windowsProcessPath returns the executable path of the first running
-// process named name (no ".exe" suffix), or "" if none is running.
-func windowsProcessPath(run CommandRunner, name string) (string, error) {
+// windowsProcess identifies one running Desktop process.
+type windowsProcess struct {
+	pid  string
+	path string
+}
+
+// windowsDesktopProcesses returns every running process named name that has
+// a visible top-level window. The Claude Code CLI is also named "claude"
+// (Get-Process and taskkill /IM both match names case-insensitively on
+// Windows, so the default "Claude" name matches it too), but a CLI session
+// invoked in a terminal never has its own top-level window - the terminal
+// host owns that window handle, not the child process - which is what
+// distinguishes it from the Desktop GUI app. Returning PIDs (rather than
+// just a path) lets callers terminate exactly these verified processes via
+// taskkill /PID, never /IM, which would still match by name alone and so
+// could just as easily hit the CLI.
+func windowsDesktopProcesses(run CommandRunner, name string) ([]windowsProcess, error) {
 	psCmd := fmt.Sprintf(
-		"(Get-Process -Name '%s' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path)",
+		`Get-Process -Name '%s' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { "$($_.Id)`+"`t"+`$($_.Path)" }`,
 		strings.ReplaceAll(name, "'", "''"),
 	)
 	out, err := run("powershell", "-NoProfile", "-NonInteractive", "-Command", psCmd)
 	if err != nil {
-		return "", fmt.Errorf("checking for running %s: %w", name, err)
+		return nil, fmt.Errorf("checking for running %s: %w", name, err)
 	}
-	return strings.TrimSpace(string(out)), nil
+	var procs []windowsProcess
+	for _, line := range strings.Split(string(out), "\n") {
+		// Trim only a trailing \r (Windows line endings) - a blanket
+		// TrimSpace would also strip a legitimately empty trailing Path
+		// field (rare, but possible if PowerShell can't read it for a
+		// protected process), making that line indistinguishable from one
+		// with no tab at all.
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		pid := strings.TrimSpace(parts[0])
+		if _, err := strconv.Atoi(pid); err != nil {
+			continue
+		}
+		procs = append(procs, windowsProcess{pid: pid, path: strings.TrimRight(parts[1], "\r")})
+	}
+	return procs, nil
+}
+
+// windowsKillArgs builds "/PID <id>" pairs for taskkill, one per process.
+func windowsKillArgs(procs []windowsProcess) []string {
+	args := make([]string, 0, len(procs)*2)
+	for _, p := range procs {
+		args = append(args, "/PID", p.pid)
+	}
+	return args
 }
 
 // --- linux ---
@@ -268,23 +364,40 @@ func stopLinux(run CommandRunner, sleep func(time.Duration), name string) (*Hand
 		return &Handle{running: false}, nil
 	}
 	exePath := readlinkExe(run, pids[0])
+	if exePath == "" {
+		// Without a relaunch path there's no way for Start to bring the
+		// app back - refuse to stop it rather than leave the user without
+		// their app even after a successful sync.
+		return nil, fmt.Errorf("could not determine the relaunch path for %s, refusing to stop it", name)
+	}
 	args := procArgs(run, pids[0])
 	env := procEnviron(run, pids[0])
 
-	_, _ = run("pkill", "-TERM", "-x", name)
+	// Signal the exact PIDs already identified by name+state, never
+	// pkill/pgrep's own name matching: -x only requires a full-string
+	// match, it doesn't escape regex metacharacters in name, so a
+	// configured override like "claude.desktop" would also match an
+	// unrelated "claudeXdesktop" process.
+	_, _ = run("kill", append([]string{"-TERM"}, pids...)...)
 
 	exited := waitForExit(sleep, func() (bool, error) {
 		p, err := livePIDs(run, name)
 		return len(p) == 0, err
 	})
 	if !exited {
-		_, _ = run("pkill", "-9", "-x", name)
 		remaining, err := livePIDs(run, name)
 		if err != nil {
 			return nil, err
 		}
 		if len(remaining) > 0 {
-			return nil, fmt.Errorf("%s is still running after a force-kill attempt", name)
+			_, _ = run("kill", append([]string{"-9"}, remaining...)...)
+			remaining, err = livePIDs(run, name)
+			if err != nil {
+				return nil, err
+			}
+			if len(remaining) > 0 {
+				return nil, fmt.Errorf("%s is still running after a force-kill attempt", name)
+			}
 		}
 	}
 
@@ -377,13 +490,19 @@ func readProcNulList(run CommandRunner, pid, field string) []string {
 	if _, err := strconv.Atoi(pid); err != nil {
 		return nil
 	}
-	out, err := run("sh", "-c", fmt.Sprintf("tr '\\0' '\\n' < /proc/%s/%s", pid, field))
+	// Read the raw NUL-separated bytes and split only on NUL - translating
+	// to newlines first (as this used to, via `tr '\0' '\n'`) would also
+	// turn any literal newline already inside an argument or environment
+	// value (e.g. a multi-line exported value, or a Bash function
+	// definition carried in the environment) into a second split point,
+	// truncating that entry.
+	out, err := run("cat", "/proc/"+pid+"/"+field)
 	if err != nil {
 		return nil
 	}
-	lines := strings.Split(string(out), "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
+	raw := strings.TrimSuffix(string(out), "\x00")
+	if raw == "" {
+		return nil
 	}
-	return lines
+	return strings.Split(raw, "\x00")
 }

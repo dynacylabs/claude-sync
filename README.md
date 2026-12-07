@@ -288,6 +288,15 @@ name, override it in `config.yaml`:
 desktop_process_name: my-claude-binary
 ```
 
+On Windows, the Claude Code CLI is also named `claude.exe`; `--restart-desktop`
+only ever targets a process that owns a visible window, so it never touches
+a CLI session even when one happens to be running.
+
+If Desktop can't be confirmed stopped (it's still running after a
+force-kill attempt, or its relaunch path couldn't be captured), the sync is
+aborted entirely rather than run with Desktop potentially still
+reading/writing the same files.
+
 It has no effect with `--dry-run` (nothing is written, so there's nothing to
 protect Desktop from).
 
