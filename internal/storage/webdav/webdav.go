@@ -103,13 +103,19 @@ func New(cfg *storage.StorageConfig) (storage.Storage, error) {
 	}, nil
 }
 
-// tlsHandshakeMu serializes every TLS handshake dialed via
-// serializeTLSHandshakes, process-wide. It isn't per-Client/per-host on
-// purpose: the race it guards against lives in crypto/x509's shared,
-// process-global certificate-validation cache, not in anything scoped to
-// one host, so serializing per-Client wouldn't help if more than one
-// WebDAV Client (or any other code sharing that cache) dials concurrently.
-var tlsHandshakeMu sync.Mutex
+// tlsHandshakeSem serializes every TLS handshake dialed via
+// serializeTLSHandshakes, process-wide, by acting as a capacity-1 mutex a
+// caller can also abandon via select on ctx.Done() — a plain sync.Mutex
+// can't be acquired with a context, so a request that's canceled (or hits
+// the client's own timeout) while waiting behind an unrelated stalled
+// handshake would otherwise stay blocked in DialTLSContext until that
+// unrelated handshake finishes, instead of unwinding on its own deadline.
+// Not per-Client/per-host on purpose: the race it guards against lives in
+// crypto/x509's shared, process-global certificate-validation cache, not
+// in anything scoped to one host, so serializing per-Client wouldn't help
+// if more than one WebDAV Client (or any other code sharing that cache)
+// dials concurrently.
+var tlsHandshakeSem = make(chan struct{}, 1)
 
 // serializeTLSHandshakes wraps dialContext (the transport's plain TCP
 // dialer) into a DialTLSContext that performs the TLS handshake itself,
@@ -144,8 +150,14 @@ func serializeTLSHandshakes(dialContext func(ctx context.Context, network, addr 
 		}
 		tlsConn := tls.Client(rawConn, cfg)
 
-		tlsHandshakeMu.Lock()
-		defer tlsHandshakeMu.Unlock()
+		select {
+		case tlsHandshakeSem <- struct{}{}:
+		case <-ctx.Done():
+			_ = rawConn.Close()
+			return nil, ctx.Err()
+		}
+		defer func() { <-tlsHandshakeSem }()
+
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = rawConn.Close()
 			return nil, err
