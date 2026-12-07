@@ -2222,10 +2222,11 @@ func verifyKeyMatchesRemote(ctx context.Context, store storage.Storage, keyPath 
 	}
 
 	// Download the test file
-	encrypted, err := store.Download(ctx, testObj.Key)
+	rc, err := store.Download(ctx, testObj.Key)
 	if err != nil {
 		return nil // Download failed, will fail later during pull
 	}
+	defer func() { _ = rc.Close() }()
 
 	// Try to decrypt with current key
 	enc, err := crypto.NewEncryptor(keyPath)
@@ -2233,8 +2234,14 @@ func verifyKeyMatchesRemote(ctx context.Context, store storage.Storage, keyPath 
 		return fmt.Errorf("failed to load encryption key: %w", err)
 	}
 
-	_, err = enc.Decrypt(encrypted)
+	plain, err := enc.Decrypt(rc)
 	if err != nil {
+		return fmt.Errorf("key_mismatch: cannot decrypt remote files with current key")
+	}
+	// age validates the recipient during Decrypt's header parsing above, but
+	// reading confirms the body actually decrypts (a truncated or corrupt
+	// object could still fail here even with a matching key).
+	if _, err := io.Copy(io.Discard, plain); err != nil {
 		return fmt.Errorf("key_mismatch: cannot decrypt remote files with current key")
 	}
 
@@ -2827,7 +2834,10 @@ func desktopForgetCmd() *cobra.Command {
 		Use:   "forget <session-id>",
 		Short: "Permanently remove a Desktop session record everywhere",
 		Long: `Permanently remove a Claude Desktop session pointer record — locally
-(this machine's session store) and from remote storage.
+(every copy in this machine's own session store), from remote storage, and
+from every other device that syncs this bucket. Other devices pick up the
+removal the next time they push or pull; a device that already has a local
+copy has it deleted then, instead of resurrecting the record in the bucket.
 
 Desktop session records are "only grows" by design: a normal push or pull
 never deletes one just because a local copy disappeared, precisely so a

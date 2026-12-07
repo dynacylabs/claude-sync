@@ -1,8 +1,10 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,7 +41,7 @@ func (m *mockStorage) Upload(_ context.Context, key string, data []byte) error {
 	return nil
 }
 
-func (m *mockStorage) Download(_ context.Context, key string) ([]byte, error) {
+func (m *mockStorage) Download(_ context.Context, key string) (io.ReadCloser, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	obj, ok := m.objects[key]
@@ -48,7 +50,7 @@ func (m *mockStorage) Download(_ context.Context, key string) ([]byte, error) {
 	}
 	cp := make([]byte, len(obj.data))
 	copy(cp, obj.data)
-	return cp, nil
+	return io.NopCloser(bytes.NewReader(cp)), nil
 }
 
 func (m *mockStorage) Delete(_ context.Context, key string) error {
@@ -112,7 +114,7 @@ func (m *mockStorage) ListUserObjects(ctx context.Context) ([]storage.ObjectInfo
 	var result []storage.ObjectInfo
 	for _, obj := range objs {
 		if strings.HasPrefix(obj.Key, "_metadata/") || strings.HasPrefix(obj.Key, "_external/") ||
-			strings.HasPrefix(obj.Key, CCDSessionsPrefix) {
+			strings.HasPrefix(obj.Key, CCDSessionsPrefix) || strings.HasPrefix(obj.Key, CCDTombstonesPrefix) {
 			continue
 		}
 		result = append(result, obj)

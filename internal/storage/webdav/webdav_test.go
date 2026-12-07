@@ -2,6 +2,7 @@ package webdav
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -230,9 +231,14 @@ func TestDownload(t *testing.T) {
 		httpClient: server.Client(),
 	}
 
-	data, err := client.Download(context.Background(), "test.age")
+	rc, err := client.Download(context.Background(), "test.age")
 	if err != nil {
 		t.Errorf("Download() error = %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Errorf("reading Download() body error = %v", err)
 	}
 	if string(data) != string(expectedData) {
 		t.Errorf("Download() = %q, want %q", string(data), string(expectedData))

@@ -1,0 +1,136 @@
+package sync
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// decryptAndDecompress streams decrypt -> (optional) decompress instead of
+// buffering each stage, so both the gzipped and legacy uncompressed forms
+// must still round-trip, and the size bound must still apply without
+// needing a multi-gigabyte payload to prove it.
+func TestDecryptAndDecompressRoundTrip(t *testing.T) {
+	machine := newTestMachine(t, newMockStorage())
+	plaintext := []byte(strings.Repeat("hello streaming world ", 100))
+
+	compressed, err := gzipCompress(plaintext)
+	if err != nil {
+		t.Fatalf("gzipCompress: %v", err)
+	}
+	encryptedGzip, err := machine.syncer.encryptor.Encrypt(compressed)
+	if err != nil {
+		t.Fatalf("Encrypt (gzip): %v", err)
+	}
+
+	got, err := machine.syncer.decryptAndDecompress(bytes.NewReader(encryptedGzip), maxDecompressedSize)
+	if err != nil {
+		t.Fatalf("decryptAndDecompress (gzip): %v", err)
+	}
+	if string(got) != string(plaintext) {
+		t.Errorf("gzip round trip mismatch: got %d bytes, want %d", len(got), len(plaintext))
+	}
+
+	// Backward-compat: a remote blob encrypted but never gzip-compressed.
+	encryptedPlain, err := machine.syncer.encryptor.Encrypt(plaintext)
+	if err != nil {
+		t.Fatalf("Encrypt (plain): %v", err)
+	}
+	got, err = machine.syncer.decryptAndDecompress(bytes.NewReader(encryptedPlain), maxDecompressedSize)
+	if err != nil {
+		t.Fatalf("decryptAndDecompress (plain): %v", err)
+	}
+	if string(got) != string(plaintext) {
+		t.Errorf("plain round trip mismatch: got %d bytes, want %d", len(got), len(plaintext))
+	}
+}
+
+// A payload over the caller's limit must error rather than be silently
+// truncated — exercised with a tiny limit instead of a multi-gigabyte
+// payload, since decryptAndDecompress takes the bound as a parameter.
+func TestDecryptAndDecompressEnforcesLimit(t *testing.T) {
+	machine := newTestMachine(t, newMockStorage())
+	plaintext := []byte(strings.Repeat("x", 1000))
+
+	encrypted, err := machine.syncer.encryptor.Encrypt(plaintext)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+
+	if _, err := machine.syncer.decryptAndDecompress(bytes.NewReader(encrypted), 10); err == nil {
+		t.Error("expected an error when decrypted size exceeds the limit")
+	}
+}
+
+// raceInjectingStorage simulates a live process appending to the local file
+// at the exact moment uploadFile hands the already-read bytes off to
+// storage.Upload — the race the localForm fix closes for every synced file,
+// not just history.jsonl.
+type raceInjectingStorage struct {
+	*mockStorage
+	path     string
+	extra    []byte
+	appended bool
+}
+
+func (r *raceInjectingStorage) Upload(ctx context.Context, key string, data []byte) error {
+	if !r.appended {
+		r.appended = true
+		f, err := os.OpenFile(r.path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(r.extra); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+	}
+	return r.mockStorage.Upload(ctx, key, data)
+}
+
+// uploadFile must record the state hash of the bytes it actually read and
+// uploaded, not whatever is on disk by the time it gets around to hashing —
+// otherwise a concurrent append between the read and the (previously
+// disk-re-reading) hash step gets marked "already uploaded" and the next
+// push silently skips it. This used to only hold for history.jsonl; it must
+// hold for every file.
+func TestUploadFileHashesBytesActuallyUploadedNotRacedDiskContent(t *testing.T) {
+	store := newMockStorage()
+	machine := newTestMachine(t, store)
+	ctx := context.Background()
+
+	const relPath = "settings.json"
+	fullPath := filepath.Join(machine.claudeDir, relPath)
+	original := []byte(`{"a":1}`)
+	if err := os.WriteFile(fullPath, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	raceStore := &raceInjectingStorage{mockStorage: store, path: fullPath, extra: []byte("RACE")}
+	machine.syncer.storage = raceStore
+
+	if err := machine.syncer.uploadFile(ctx, relPath); err != nil {
+		t.Fatalf("uploadFile: %v", err)
+	}
+
+	st := machine.syncer.state.GetFile(relPath)
+	if st == nil {
+		t.Fatal("expected a state entry after upload")
+	}
+	if st.Hash != HashBytes(original) {
+		t.Errorf("state hash should match the bytes actually read and uploaded (pre-race); got a different hash")
+	}
+	onDiskHash, err := HashFile(fullPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Hash == onDiskHash {
+		t.Error("state hash should not match the raced-onto-disk content, or the next push would wrongly skip the appended bytes")
+	}
+}

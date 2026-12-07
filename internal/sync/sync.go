@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -622,15 +623,14 @@ func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 		return fmt.Errorf("failed to upload: %w", err)
 	}
 
-	// Update state
+	// Update state. Hash localForm — the bytes actually read for this
+	// upload — for every file, not just history.jsonl: re-reading fullPath
+	// here (as this used to do) races a live session that appends between
+	// the initial ReadFile and this point, recording the new on-disk bytes
+	// as already uploaded even though they were never read or sent, which
+	// makes the next push silently skip that append.
 	info, _ := os.Stat(fullPath)
-	var hash string
-	if relativePath == HistoryFile {
-		hash = HashBytes(localForm)
-	} else {
-		hash, _ = HashFile(fullPath)
-	}
-	s.state.UpdateFile(relativePath, info, hash)
+	s.state.UpdateFile(relativePath, info, HashBytes(localForm))
 	s.state.MarkUploaded(relativePath)
 
 	return nil
@@ -642,28 +642,72 @@ func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 // content without writing it to disk, and so a byte comparison against the
 // local file compares like with like.
 func (s *Syncer) fetchDecoded(ctx context.Context, relativePath, remoteKey string) ([]byte, error) {
-	encrypted, err := s.storage.Download(ctx, remoteKey)
+	data, err := s.downloadDecrypted(ctx, remoteKey, maxDecompressedSize)
 	if err != nil {
-		return nil, fmt.Errorf("failed to download: %w", err)
-	}
-
-	data, err := s.encryptor.Decrypt(encrypted)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt: %w", err)
-	}
-
-	// Decompress if gzipped (backward-compatible with uncompressed data)
-	if isGzipped(data) {
-		data, err = gzipDecompress(data)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decompress: %w", err)
-		}
+		return nil, err
 	}
 
 	// Replace portable tokens with this device's paths in session content
 	if IsPortableContentPath(relativePath) {
 		data = s.paths.ResolveContent(relativePath, data)
 	}
+	return data, nil
+}
+
+// downloadDecrypted downloads, decrypts and (if gzipped) decompresses a
+// remote object, returning the plaintext bytes. See decryptAndDecompress for
+// why this streams rather than buffering each stage.
+func (s *Syncer) downloadDecrypted(ctx context.Context, remoteKey string, limit int64) ([]byte, error) {
+	rc, err := s.storage.Download(ctx, remoteKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to download: %w", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	return s.decryptAndDecompress(rc, limit)
+}
+
+// decryptAndDecompress decrypts r and, if the result is gzipped, decompresses
+// it, returning the plaintext bytes. It streams the decrypt and decompress
+// stages — neither the decrypted nor the decompressed form is ever fully
+// buffered alongside the other — so peak memory for a single fetch is close
+// to one copy of the final plaintext (bounded by limit) rather than the sum
+// of every intermediate form. The final plaintext is still materialized in
+// full: callers that need to token-translate paths or parse JSON require the
+// whole object anyway. Kept separate from downloadDecrypted so callers that
+// must tell "no remote object" apart from "downloaded but undecryptable"
+// (PullMCP) can still do so.
+func (s *Syncer) decryptAndDecompress(r io.Reader, limit int64) ([]byte, error) {
+	plain, err := s.encryptor.Decrypt(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt: %w", err)
+	}
+
+	// Peek at the magic bytes to decide whether to decompress, without
+	// consuming them — backward-compatible with older, uncompressed remote
+	// blobs.
+	br := bufio.NewReader(plain)
+	magic, _ := br.Peek(2)
+	var reader io.Reader = br
+	if isGzipped(magic) {
+		gzr, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decompress: %w", err)
+		}
+		defer func() { _ = gzr.Close() }()
+		reader = gzr
+	}
+
+	// Limit decompressed size to prevent decompression bomb attacks (and,
+	// for the non-gzipped path, an oversized plaintext).
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to decompress: %w", err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("decompressed data exceeds %d bytes limit", limit)
+	}
+
 	return data, nil
 }
 
@@ -689,7 +733,7 @@ func (s *Syncer) mergeHistoryForPush(ctx context.Context, relativePath, fullPath
 		return nil, fmt.Errorf("fetching remote history for merge: %w", err)
 	}
 
-	merged, addedLines, err := MergeHistoryPayloads(local, remote)
+	_, addedLines, err := MergeHistoryPayloads(local, remote)
 	if err != nil {
 		return nil, fmt.Errorf("merging history: %w", err)
 	}
@@ -700,7 +744,19 @@ func (s *Syncer) mergeHistoryForPush(ctx context.Context, relativePath, fullPath
 	if err := appendHistoryLines(fullPath, addedLines); err != nil {
 		return nil, fmt.Errorf("appending merged history: %w", err)
 	}
-	return merged, nil
+
+	// Re-read instead of returning the pre-append `local` snapshot plus
+	// addedLines: a live Claude Code session can append its own line
+	// between the initial read and this point, and that line must be part
+	// of what gets uploaded now or it is missing from the bucket until the
+	// next push happens to run (and lost entirely if the process crashes
+	// first — it is never lost from this file, only from this upload,
+	// since appendHistoryLines only ever appends).
+	final, err := os.ReadFile(fullPath)
+	if err != nil {
+		return nil, fmt.Errorf("re-reading history after merge: %w", err)
+	}
+	return final, nil
 }
 
 // pullMergeHistory folds the remote history into the local file by APPENDING
@@ -971,25 +1027,10 @@ func (s *Syncer) uploadManifest(ctx context.Context) error {
 func (s *Syncer) downloadManifest(ctx context.Context) (*FileManifest, error) {
 	remoteKey := ManifestKey + ".age"
 
-	// Download
-	encrypted, err := s.storage.Download(ctx, remoteKey)
+	data, err := s.downloadDecrypted(ctx, remoteKey, maxDecompressedSize)
 	if err != nil {
 		// Manifest may not exist for older syncs - that's OK
 		return nil, nil
-	}
-
-	// Decrypt
-	data, err := s.encryptor.Decrypt(encrypted)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt manifest: %w", err)
-	}
-
-	// Decompress if gzipped
-	if isGzipped(data) {
-		data, err = gzipDecompress(data)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decompress manifest: %w", err)
-		}
 	}
 
 	// Parse
@@ -1338,23 +1379,17 @@ func (s *Syncer) PullMCP(ctx context.Context) (*MCPPullResult, error) {
 
 	// Download remote MCP data
 	remoteKey := config.MCPRemoteKey + ".age"
-	encrypted, err := s.storage.Download(ctx, remoteKey)
+	rc, err := s.storage.Download(ctx, remoteKey)
 	if err != nil {
 		// If the key doesn't exist, no remote MCP data
 		result.NoRemote = true
 		return result, nil
 	}
+	defer func() { _ = rc.Close() }()
 
-	decrypted, err := s.encryptor.Decrypt(encrypted)
+	decrypted, err := s.decryptAndDecompress(rc, maxDecompressedSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt MCP data: %w", err)
-	}
-
-	if isGzipped(decrypted) {
-		decrypted, err = gzipDecompress(decrypted)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decompress MCP data: %w", err)
-		}
 	}
 
 	var remoteServers MCPServers
