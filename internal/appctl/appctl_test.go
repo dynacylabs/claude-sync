@@ -3,6 +3,7 @@ package appctl
 import (
 	"encoding/base64"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -32,8 +33,17 @@ func decodedPowerShellScript(t *testing.T, args []string) string {
 }
 
 // psLine formats one row the way `ps -eo pid,stat,comm -ww` would.
+// psLine formats one row the way `ps -eo pid,stat,uid,comm -ww` would, for
+// a process owned by the current user (livePIDs filters on UID, so tests
+// must use the real one to be seen at all).
 func psLine(pid, stat, comm string) string {
-	return fmt.Sprintf("%s %s %s", pid, stat, comm)
+	return fmt.Sprintf("%s %s %d %s", pid, stat, os.Getuid(), comm)
+}
+
+// psLineOtherUser is psLine for a process owned by a different user -
+// livePIDs must never match these.
+func psLineOtherUser(pid, stat, comm string) string {
+	return fmt.Sprintf("%s %s %d %s", pid, stat, os.Getuid()+1, comm)
 }
 
 type call struct {
@@ -202,6 +212,7 @@ func TestStopDarwin_StillRunningAfterForceKill(t *testing.T) {
 	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // poll: still running
 	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // re-check to get the PIDs to signal
 	f.queue("kill", nil, nil)
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // post-force-kill poll: still running
 	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // verify: still running
 
 	_, err := stopDarwin(f.run, f.runBounded, noSleep, "Claude")
@@ -217,6 +228,29 @@ func TestStopDarwin_PsErrorPropagates(t *testing.T) {
 	_, err := stopDarwin(f.run, f.runBounded, noSleep, "Claude")
 	if err == nil {
 		t.Fatalf("expected an error to propagate when ps itself fails")
+	}
+}
+
+// If the exit-check after the graceful quit fails transiently (not because
+// Desktop is still running, but because the check itself errored), the
+// quit signal was already sent and Desktop may well have exited. Stop must
+// still return a usable handle alongside the error, so the caller can
+// attempt a relaunch instead of being left with neither a confirmed-stopped
+// Desktop nor any way to bring it back.
+func TestStopDarwin_PreservesHandleWhenVerificationFails(t *testing.T) {
+	withSinglePoll(t)
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // initial: running
+	f.queue("osascript", nil, nil)
+	f.queue("ps", []byte(psLine("123", "Sl", "Claude")), nil) // poll: still running -> grace period expires
+	f.queue("ps", nil, fmt.Errorf("ps: transient failure"))   // re-check to get the PIDs to signal fails
+
+	h, err := stopDarwin(f.run, f.runBounded, noSleep, "Claude")
+	if err == nil {
+		t.Fatalf("expected the verification error to propagate")
+	}
+	if h == nil || !h.running {
+		t.Fatalf("expected a usable handle despite the verification error, got %+v", h)
 	}
 }
 
@@ -263,6 +297,88 @@ func TestLivePIDs_MatchesDarwinFullPathComm(t *testing.T) {
 	}
 	if len(pids) != 1 || pids[0] != "123" {
 		t.Fatalf("pids = %v, want [123]", pids)
+	}
+}
+
+// A macOS install path containing spaces (e.g. a per-user home directory
+// like "/Users/Alice Smith/...") must survive intact: a naive
+// strings.Fields split on the whole ps line would misalign the
+// fixed-position pid/stat/uid columns, or truncate comm at the first space.
+func TestLivePIDs_PreservesSpacesInComm(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLine("123", "Sl", "/Users/Alice Smith/Applications/Claude.app/Contents/MacOS/Claude")), nil)
+
+	pids, err := livePIDs(f.run, "Claude")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pids) != 1 || pids[0] != "123" {
+		t.Fatalf("pids = %v, want [123]", pids)
+	}
+}
+
+// An unrelated app whose own path happens to contain "Claude" as a path
+// segment, not as its basename, must never match.
+func TestLivePIDs_DoesNotMatchUnrelatedAppWithClaudeInPath(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLine("123", "Sl", "/Applications/Claude Tools/Contents/MacOS/Helper")), nil)
+
+	pids, err := livePIDs(f.run, "Claude")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pids) != 0 {
+		t.Fatalf("pids = %v, want none (basename is Helper, not Claude)", pids)
+	}
+}
+
+// ps -e lists every user's processes; a Desktop instance running as a
+// different user is neither this invocation's to stop nor safe to signal.
+func TestLivePIDs_ExcludesOtherUsersProcesses(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLineOtherUser("123", "Sl", "Claude")), nil)
+
+	pids, err := livePIDs(f.run, "Claude")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pids) != 0 {
+		t.Fatalf("pids = %v, want none (process belongs to a different user)", pids)
+	}
+}
+
+// Linux's kernel comm field is hard-limited to 15 bytes, so a configured
+// override longer than that (the README's own example, "my-claude-binary",
+// is 16 chars) can never match comm exactly even for the right process.
+// livePIDs must confirm via the untruncated /proc/<pid>/exe instead of
+// treating Desktop as not running.
+func TestLivePIDs_ResolvesExeForLongOverrideName(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLine("123", "Sl", "my-claude-binar")), nil) // kernel-truncated to 15 bytes
+	f.queue("readlink", []byte("/usr/bin/my-claude-binary\n"), nil)
+
+	pids, err := livePIDs(f.run, "my-claude-binary")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pids) != 1 || pids[0] != "123" {
+		t.Fatalf("pids = %v, want [123]", pids)
+	}
+}
+
+// A different long-named process that happens to share the same truncated
+// 15-byte comm prefix must not be mistaken for the configured override.
+func TestLivePIDs_RejectsDifferentLongNameSharingTruncatedPrefix(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLine("123", "Sl", "my-claude-binar")), nil)
+	f.queue("readlink", []byte("/usr/bin/my-claude-binary-unrelated\n"), nil)
+
+	pids, err := livePIDs(f.run, "my-claude-binary")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pids) != 0 {
+		t.Fatalf("pids = %v, want none (exe basename doesn't actually match)", pids)
 	}
 }
 
@@ -443,6 +559,51 @@ func TestWindowsDesktopProcesses_ParsesMultipleLines(t *testing.T) {
 	}
 	if len(procs) != 2 || procs[0].pid != "1234" || procs[1].pid != "5678" {
 		t.Fatalf("procs = %+v, want pids [1234 5678]", procs)
+	}
+}
+
+// Get-Process -Name and Get-Item both treat their argument as a wildcard
+// pattern even when single-quoted - quoting only prevents PowerShell
+// variable interpolation, not this. The probe must use -eq against
+// ProcessName and -LiteralPath against the executable path, neither of
+// which this guards directly (the fake runner can't exercise real
+// PowerShell wildcard semantics), but it does guard the script text itself
+// against reintroducing -Name/bare Get-Item.
+func TestWindowsDesktopProcesses_UsesLiteralMatchingNotWildcards(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("powershell", []byte(windowsProcLine("1234", `C:\Program Files\Claude\Claude.exe`)), nil)
+
+	if _, err := windowsDesktopProcesses(f.run, "Claude[1]"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	script := decodedPowerShellScript(t, f.calls[0].args)
+	if strings.Contains(script, "Get-Process -Name") {
+		t.Fatalf("Get-Process -Name treats its argument as a wildcard even when quoted; must filter via ProcessName -eq instead: %q", script)
+	}
+	if !strings.Contains(script, "ProcessName -eq") {
+		t.Fatalf("expected an exact ProcessName -eq comparison, got %q", script)
+	}
+	if !strings.Contains(script, "-LiteralPath") {
+		t.Fatalf("expected Get-Item -LiteralPath (plain Get-Item also treats its argument as a wildcard), got %q", script)
+	}
+	// The configured name must still reach the script as a literal value,
+	// brackets and all - substituting it into the -eq comparison is safe
+	// regardless, since -eq never does wildcard matching.
+	if !strings.Contains(script, "Claude[1]") {
+		t.Fatalf("expected the literal configured name in the script, got %q", script)
+	}
+}
+
+// A matching process whose Path or ProductName can't be read at all (e.g.
+// an elevated Desktop instance this invocation can't inspect) must fail
+// the whole probe, not be silently dropped - otherwise stopWindows sees an
+// empty result and concludes Desktop isn't running while it still is.
+func TestWindowsDesktopProcesses_FailsClosedOnUnreadableProcess(t *testing.T) {
+	f := newFakeRunner()
+	f.queue("powershell", nil, fmt.Errorf("exit status 1")) // the script's own `throw` surfaces as a nonzero exit
+
+	if _, err := windowsDesktopProcesses(f.run, "Claude"); err == nil {
+		t.Fatalf("expected an error instead of silently returning an empty/partial result")
 	}
 }
 
@@ -653,6 +814,28 @@ func TestStopLinux_RefusesWithoutExePath(t *testing.T) {
 	}
 	if f.countCalls("kill") != 0 {
 		t.Fatalf("should not terminate Desktop without a captured relaunch path")
+	}
+}
+
+// Same as the Darwin case: a verification failure after the TERM signal
+// was already sent must not discard the captured relaunch handle.
+func TestStopLinux_PreservesHandleWhenVerificationFails(t *testing.T) {
+	withSinglePoll(t)
+	f := newFakeRunner()
+	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil)
+	f.queue("readlink", []byte("/usr/bin/claude-desktop\n"), nil)
+	f.queue("cat", []byte("claude-desktop\x00"), nil)
+	f.queue("cat", []byte("DISPLAY=:1\x00"), nil)
+	f.queue("kill", nil, nil)                                         // SIGTERM
+	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil) // poll: still running
+	f.queue("ps", nil, fmt.Errorf("ps: transient failure"))           // re-check fails
+
+	h, err := stopLinux(f.run, noSleep, "claude-desktop")
+	if err == nil {
+		t.Fatalf("expected the verification error to propagate")
+	}
+	if h == nil || !h.running || h.exePath == "" {
+		t.Fatalf("expected a usable handle despite the verification error, got %+v", h)
 	}
 }
 

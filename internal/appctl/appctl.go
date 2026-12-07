@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -209,6 +210,7 @@ func stopDarwin(run CommandRunner, runBounded TimeoutRunner, sleep func(time.Dur
 	if len(pids) == 0 {
 		return &Handle{running: false}, nil
 	}
+	handle := &Handle{running: true, processName: name}
 
 	// Graceful quit first, so Desktop closes its session files cleanly
 	// rather than being cut off mid-write. Bounded by gracePeriod: an Apple
@@ -225,7 +227,12 @@ func stopDarwin(run CommandRunner, runBounded TimeoutRunner, sleep func(time.Dur
 	if !exited {
 		remaining, err := livePIDs(run, name)
 		if err != nil {
-			return nil, err
+			// The graceful-quit signal was already sent - Desktop may
+			// well have exited - but this check can't confirm either way.
+			// Return the handle anyway so the caller can still attempt a
+			// relaunch instead of being left with neither a
+			// confirmed-stopped Desktop nor any way to bring it back.
+			return handle, fmt.Errorf("could not verify whether %s exited: %w", name, err)
 		}
 		if len(remaining) > 0 {
 			// Signal the exact PIDs already identified by name+state,
@@ -234,17 +241,29 @@ func stopDarwin(run CommandRunner, runBounded TimeoutRunner, sleep func(time.Dur
 			// in name, so a configured override like "claude.desktop"
 			// would also match an unrelated "claudeXdesktop" process.
 			_, _ = run("kill", append([]string{"-9"}, remaining...)...)
-			remaining, err = livePIDs(run, name)
-			if err != nil {
-				return nil, err
-			}
-			if len(remaining) > 0 {
-				return nil, fmt.Errorf("%s is still running after a force-kill attempt", name)
+			// SIGKILL requests termination but doesn't wait for it, so an
+			// immediate single check can still see the process before the
+			// kernel finishes tearing it down - poll instead of trusting
+			// one snapshot.
+			killed := waitForExit(sleep, func() (bool, error) {
+				p, err := livePIDs(run, name)
+				return len(p) == 0, err
+			})
+			if !killed {
+				remaining, err := livePIDs(run, name)
+				if err != nil {
+					return handle, fmt.Errorf("could not verify whether %s exited after a force-kill: %w", name, err)
+				}
+				if len(remaining) > 0 {
+					// Confirmed still running: nothing to restart, it
+					// never stopped.
+					return nil, fmt.Errorf("%s is still running after a force-kill attempt", name)
+				}
 			}
 		}
 	}
 
-	return &Handle{running: true, processName: name}, nil
+	return handle, nil
 }
 
 func startDarwin(run CommandRunner, h *Handle) error {
@@ -252,38 +271,96 @@ func startDarwin(run CommandRunner, h *Handle) error {
 	return err
 }
 
-// livePIDs returns the PIDs of every process exactly named name, excluding
-// zombies. A zombie (state Z) keeps matching by name forever - until its
-// parent reaps it, which some Electron builds never get around to for
-// short-lived helper processes - even though it's already dead and can't
-// be signaled or relaunched. Without this filter, one stray zombie makes
-// Stop wrongly conclude Desktop never exited even after a successful kill.
+// livePIDs returns the PIDs of every process belonging to the invoking
+// user and exactly named name, excluding zombies. ps -e lists every user's
+// processes; a Desktop instance running as a different user (another login
+// session, a service account) is neither this invocation's to stop nor
+// safe to signal, so results are restricted to the current UID. A zombie
+// (state Z) keeps matching by name forever - until its parent reaps it,
+// which some Electron builds never get around to for short-lived helper
+// processes - even though it's already dead and can't be signaled or
+// relaunched. Without this filter, one stray zombie makes Stop wrongly
+// conclude Desktop never exited even after a successful kill.
 func livePIDs(run CommandRunner, name string) ([]string, error) {
 	// -ww: don't truncate the comm column to terminal width. On Linux comm
 	// is already the bare process name (and typically short), but on macOS
 	// ps reports comm as the full executable path (e.g.
 	// "/Applications/Claude.app/Contents/MacOS/Claude"), which -ww keeps
 	// intact so the basename comparison below sees the whole thing.
-	out, err := run("ps", "-eo", "pid,stat,comm", "-ww")
+	out, err := run("ps", "-eo", "pid,stat,uid,comm", "-ww")
 	if err != nil {
 		return nil, fmt.Errorf("checking for running %s: %w", name, err)
 	}
+	currentUID := strconv.Itoa(os.Getuid())
 	var pids []string
 	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
+		// comm (the last column) can itself contain spaces - a macOS
+		// install path like "/Users/Alice Smith/.../Claude", or an
+		// unrelated app under "/Applications/Claude Tools/" that must
+		// NOT be matched as "Claude". A plain strings.Fields split would
+		// either misalign the fixed-position columns before it or
+		// silently drop everything after the first space. Take exactly
+		// the first 3 whitespace-separated tokens (pid, stat, uid), then
+		// treat the remainder of the line, untouched, as comm.
+		fields, comm := splitLeadingFields(line, 3)
+		if len(fields) < 3 || comm == "" {
 			continue
 		}
-		pid, stat, comm := fields[0], fields[1], fields[2]
-		// filepath.Base is a no-op on an already-bare name (the common
-		// Linux case), so this is safe unconditionally rather than
-		// branching on GOOS.
-		if filepath.Base(comm) != name || strings.ContainsRune(stat, 'Z') {
+		pid, stat, uid := fields[0], fields[1], fields[2]
+		if uid != currentUID || strings.ContainsRune(stat, 'Z') {
+			continue
+		}
+		if !commMatches(run, pid, comm, name) {
 			continue
 		}
 		pids = append(pids, pid)
 	}
 	return pids, nil
+}
+
+// splitLeadingFields splits line into its first n whitespace-separated
+// tokens, returning everything after them (left-trimmed, internal
+// whitespace untouched) as rest - unlike strings.Fields, which would also
+// split rest on its own internal spaces.
+func splitLeadingFields(line string, n int) (fields []string, rest string) {
+	rest = line
+	for i := 0; i < n; i++ {
+		rest = strings.TrimLeft(rest, " \t")
+		idx := strings.IndexAny(rest, " \t")
+		if idx < 0 {
+			fields = append(fields, rest)
+			return fields, ""
+		}
+		fields = append(fields, rest[:idx])
+		rest = rest[idx:]
+	}
+	return fields, strings.TrimLeft(rest, " \t")
+}
+
+// commMatches reports whether a process's ps comm field identifies it as
+// name. filepath.Base handles macOS reporting comm as a full executable
+// path; it's a no-op on an already-bare name (the common Linux case), so
+// applying it unconditionally is safe rather than branching on GOOS.
+//
+// Linux's kernel comm field is hard-limited to 15 bytes (TASK_COMM_LEN),
+// so a configured override longer than that (the README documents
+// "my-claude-binary", 16 chars, as a valid example) can never match
+// exactly here even for the right process - ps -ww only controls output
+// column width, not this kernel-level truncation, and nothing on the ps
+// side can work around it. When name is that long and comm matches its
+// first 15 bytes, confirm via /proc/<pid>/exe (not truncated) instead of
+// silently treating Desktop as not running; this is a no-op on macOS
+// (comm there is already untruncated, so the exact match above already
+// succeeded, and /proc doesn't exist to confirm against anyway).
+func commMatches(run CommandRunner, pid, comm, name string) bool {
+	candidate := filepath.Base(comm)
+	if candidate == name {
+		return true
+	}
+	if len(name) > 15 && candidate == name[:15] {
+		return filepath.Base(readlinkExe(run, pid)) == name
+	}
+	return false
 }
 
 // --- windows ---
@@ -303,6 +380,7 @@ func stopWindows(run CommandRunner, sleep func(time.Duration), name string) (*Ha
 		// their app even after a successful sync.
 		return nil, fmt.Errorf("could not determine the relaunch path for %s, refusing to stop it", name)
 	}
+	handle := &Handle{running: true, processName: name, exePath: exePath}
 
 	_, _ = run("taskkill", windowsKillArgs(procs)...)
 
@@ -313,21 +391,37 @@ func stopWindows(run CommandRunner, sleep func(time.Duration), name string) (*Ha
 	if !exited {
 		remaining, err := windowsDesktopProcesses(run, name)
 		if err != nil {
-			return nil, err
+			// taskkill was already sent - Desktop may well have exited -
+			// but this check can't confirm either way. Return the handle
+			// anyway so the caller can still attempt a relaunch instead
+			// of being left with neither a confirmed-stopped Desktop nor
+			// any way to bring it back.
+			return handle, fmt.Errorf("could not verify whether %s exited: %w", name, err)
 		}
 		if len(remaining) > 0 {
 			_, _ = run("taskkill", append(windowsKillArgs(remaining), "/F", "/T")...)
-			remaining, err = windowsDesktopProcesses(run, name)
-			if err != nil {
-				return nil, err
-			}
-			if len(remaining) > 0 {
-				return nil, fmt.Errorf("%s.exe is still running after a force-kill attempt", name)
+			// A forceful taskkill doesn't guarantee the process is gone by
+			// the time it returns - poll instead of trusting one
+			// immediate snapshot.
+			killed := waitForExit(sleep, func() (bool, error) {
+				p, err := windowsDesktopProcesses(run, name)
+				return len(p) == 0, err
+			})
+			if !killed {
+				remaining, err := windowsDesktopProcesses(run, name)
+				if err != nil {
+					return handle, fmt.Errorf("could not verify whether %s exited after a force-kill: %w", name, err)
+				}
+				if len(remaining) > 0 {
+					// Confirmed still running: nothing to restart, it
+					// never stopped.
+					return nil, fmt.Errorf("%s.exe is still running after a force-kill attempt", name)
+				}
 			}
 		}
 	}
 
-	return &Handle{running: true, processName: name, exePath: exePath}, nil
+	return handle, nil
 }
 
 func startWindows(run CommandRunner, h *Handle) error {
@@ -362,9 +456,27 @@ type windowsProcess struct {
 // PIDs (rather than just a path) lets callers terminate exactly these
 // verified processes via taskkill /PID, never /IM, which would still match
 // by name alone and so could just as easily hit the CLI.
+//
+// Three more things the script is deliberately careful about:
+//   - Get-Process's own -Name parameter treats its argument as a wildcard
+//     pattern even when single-quoted (quoting only prevents PowerShell
+//     variable interpolation, not this), so an override containing "[" or
+//     "]" would silently match something else. Filtering by
+//     $_.ProcessName -eq instead makes this a literal comparison.
+//   - Get-Item has the identical wildcard behavior on its path argument;
+//     -LiteralPath avoids it so a CLI installed under a bracketed
+//     directory name is still identified correctly instead of failing to
+//     resolve (which would leave ProductName null and wrongly pass the
+//     "-ne 'Claude Code'" check).
+//   - A matching process whose Path or ProductName can't be read at all
+//     (e.g. an elevated Desktop instance this invocation can't inspect)
+//     must not be silently dropped from the result - that would let
+//     stopWindows see an empty set and conclude Desktop isn't running
+//     while it still is. throw (caught by runPowerShell's wrapper, which
+//     turns it into a real Go error) fails the whole probe instead.
 func windowsDesktopProcesses(run CommandRunner, name string) ([]windowsProcess, error) {
 	psCmd := fmt.Sprintf(
-		`Get-Process -Name '%s' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Get-Item $_.Path -ErrorAction SilentlyContinue).VersionInfo.ProductName -ne 'Claude Code' } | ForEach-Object { "$($_.Id)`+"`t"+`$($_.Path)" }`,
+		`Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq '%s' } | ForEach-Object { if (-not $_.Path) { throw "cannot read executable path for PID $($_.Id)" }; $product = (Get-Item -LiteralPath $_.Path -ErrorAction Stop).VersionInfo.ProductName; if ($product -ne 'Claude Code') { "$($_.Id)`+"`t"+`$($_.Path)" } }`,
 		strings.ReplaceAll(name, "'", "''"),
 	)
 	out, err := runPowerShell(run, psCmd)
@@ -423,6 +535,7 @@ func stopLinux(run CommandRunner, sleep func(time.Duration), name string) (*Hand
 	}
 	args := procArgs(run, pids[0])
 	env := procEnviron(run, pids[0])
+	handle := &Handle{running: true, processName: name, exePath: exePath, args: args, env: env}
 
 	// Signal the exact PIDs already identified by name+state, never
 	// pkill/pgrep's own name matching: -x only requires a full-string
@@ -438,21 +551,38 @@ func stopLinux(run CommandRunner, sleep func(time.Duration), name string) (*Hand
 	if !exited {
 		remaining, err := livePIDs(run, name)
 		if err != nil {
-			return nil, err
+			// The TERM signal was already sent - Desktop may well have
+			// exited - but this check can't confirm either way. Return
+			// the handle anyway so the caller can still attempt a
+			// relaunch instead of being left with neither a
+			// confirmed-stopped Desktop nor any way to bring it back.
+			return handle, fmt.Errorf("could not verify whether %s exited: %w", name, err)
 		}
 		if len(remaining) > 0 {
 			_, _ = run("kill", append([]string{"-9"}, remaining...)...)
-			remaining, err = livePIDs(run, name)
-			if err != nil {
-				return nil, err
-			}
-			if len(remaining) > 0 {
-				return nil, fmt.Errorf("%s is still running after a force-kill attempt", name)
+			// SIGKILL requests termination but doesn't wait for it, so an
+			// immediate single check can still see the process before the
+			// kernel finishes tearing it down - poll instead of trusting
+			// one snapshot.
+			killed := waitForExit(sleep, func() (bool, error) {
+				p, err := livePIDs(run, name)
+				return len(p) == 0, err
+			})
+			if !killed {
+				remaining, err := livePIDs(run, name)
+				if err != nil {
+					return handle, fmt.Errorf("could not verify whether %s exited after a force-kill: %w", name, err)
+				}
+				if len(remaining) > 0 {
+					// Confirmed still running: nothing to restart, it
+					// never stopped.
+					return nil, fmt.Errorf("%s is still running after a force-kill attempt", name)
+				}
 			}
 		}
 	}
 
-	return &Handle{running: true, processName: name, exePath: exePath, args: args, env: env}, nil
+	return handle, nil
 }
 
 func startLinux(launch Launcher, h *Handle) error {
