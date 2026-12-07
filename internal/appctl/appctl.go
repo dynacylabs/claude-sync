@@ -324,12 +324,49 @@ func procArgs(run CommandRunner, pid string) []string {
 	return cmdline[1:]
 }
 
-// procEnviron best-effort returns the live process's own environment from
-// /proc/<pid>/environ, so Start relaunches it with the session state (e.g.
-// DISPLAY) it actually had, not whatever claude-sync itself happens to be
-// running under.
+// procEnviron best-effort returns a live process's own environment, so
+// Start relaunches it with the session state (e.g. DISPLAY) it actually
+// had, not whatever claude-sync itself happens to be running under (e.g. a
+// plain SSH session). Chromium/Electron processes scrub their own envp
+// after startup for security, which makes /proc/<pid>/environ read back as
+// all-NUL (a list of empty lines, not an error) - so when that happens,
+// fall back to the parent process, which is normally the launcher script
+// that spawned it and doesn't scrub its own environment.
 func procEnviron(run CommandRunner, pid string) []string {
-	return readProcNulList(run, pid, "environ")
+	if env := meaningfulLines(readProcNulList(run, pid, "environ")); env != nil {
+		return env
+	}
+	if ppid := procPPID(run, pid); ppid != "" {
+		return meaningfulLines(readProcNulList(run, ppid, "environ"))
+	}
+	return nil
+}
+
+// meaningfulLines drops blank entries and reports nil if nothing is left,
+// so a scrubbed-environ result (all blank) is indistinguishable from "no
+// data" to callers deciding whether to fall back.
+func meaningfulLines(lines []string) []string {
+	var out []string
+	for _, l := range lines {
+		if l != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// procPPID best-effort returns pid's parent PID, or "" if it can't be
+// determined.
+func procPPID(run CommandRunner, pid string) string {
+	out, err := run("ps", "-o", "ppid=", "-p", pid)
+	if err != nil {
+		return ""
+	}
+	ppid := strings.TrimSpace(string(out))
+	if _, err := strconv.Atoi(ppid); err != nil {
+		return ""
+	}
+	return ppid
 }
 
 // readProcNulList best-effort reads a NUL-separated /proc/<pid>/<field>
