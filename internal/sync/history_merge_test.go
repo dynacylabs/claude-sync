@@ -600,3 +600,40 @@ func TestPushUploadsLineAppendedDuringHistoryMerge(t *testing.T) {
 		t.Errorf("upload should still contain both machines' original lines:\n%s", decrypted)
 	}
 }
+
+// If a live Claude Code session independently appends the exact line the
+// merge is about to pull in from remote — during the window between
+// uploadFile's initial read and mergeHistoryForPush fetching that remote
+// copy — appending it again from addedLines must not duplicate it.
+func TestPushDoesNotDuplicateLineConcurrentlyAppendedByLiveSession(t *testing.T) {
+	store := newMockStorage()
+	seeder := newTestMachine(t, store)
+	ctx := context.Background()
+
+	sharedLine := historyLine("shared prompt", 1000, "s-shared") + "\n"
+	writeFile(t, seeder.claudeDir, HistoryFile, sharedLine)
+	if _, err := seeder.syncer.Push(ctx); err != nil {
+		t.Fatalf("seed push: %v", err)
+	}
+
+	machine := newTestMachine(t, store)
+	fullPath := filepath.Join(machine.claudeDir, HistoryFile)
+	writeFile(t, machine.claudeDir, HistoryFile, historyLine("local only", 2000, "s-local")+"\n")
+
+	// The live session appends sharedLine itself, independently, right as
+	// mergeHistoryForPush fetches the remote copy that also has it.
+	machine.syncer.storage = &concurrentAppendOnDownloadStorage{
+		Storage: store,
+		path:    fullPath,
+		extra:   []byte(sharedLine),
+	}
+
+	if _, err := machine.syncer.Push(ctx); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	onDisk := readFile(t, machine.claudeDir, HistoryFile)
+	if count := strings.Count(onDisk, "shared prompt"); count != 1 {
+		t.Errorf("shared prompt line appears %d times on disk, want exactly 1 (the merge's own append duplicated a line the live session already wrote):\n%s", count, onDisk)
+	}
+}

@@ -2,9 +2,12 @@ package sync
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/tawanorg/claude-sync/internal/storage"
 )
 
 // readCCDRecordIfExists returns "" instead of failing the test when the
@@ -222,6 +225,110 @@ func TestForgetCCDSession_PropagatesOnPullToo(t *testing.T) {
 
 	if got := readCCDRecordIfExists(ccdOther, "install-bbb", "local_abc.json"); got != "" {
 		t.Errorf("stale local copy was not cleaned up by pull after the forget propagated: %s", got)
+	}
+}
+
+// If removing a tombstoned local file fails (Desktop still has it open, a
+// permissions hiccup, anything), push must still skip uploading it: the
+// upload path checks the tombstone directly, not just whether the earlier
+// cleanup pass happened to succeed.
+func TestPushSkipsTombstonedRecordEvenWhenLocalCleanupFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: directory permissions can't block os.Remove")
+	}
+	store := newMockStorage()
+	owner, ccdOwner := newCCDMachine(t, store, "install-aaa")
+	other, ccdOther := newCCDMachine(t, store, "install-bbb")
+	ctx := context.Background()
+
+	writeCCDRecord(t, ccdOwner, "install-aaa", "local_abc.json", ccdRecord("local_abc", "Prod cutover", 1000))
+	writeFile(t, owner.claudeDir, "CLAUDE.md", "# a")
+	if _, err := owner.syncer.Push(ctx); err != nil {
+		t.Fatalf("owner push: %v", err)
+	}
+
+	writeFile(t, other.claudeDir, "CLAUDE.md", "# b")
+	if _, err := other.syncer.Pull(ctx); err != nil {
+		t.Fatalf("other pull: %v", err)
+	}
+	if got := readCCDRecordIfExists(ccdOther, "install-bbb", "local_abc.json"); got == "" {
+		t.Fatal("test setup is wrong: other machine never received the record")
+	}
+
+	if _, err := owner.syncer.ForgetCCDSession(ctx, "local_abc"); err != nil {
+		t.Fatalf("ForgetCCDSession: %v", err)
+	}
+
+	// Make the containing directory read-only so os.Remove fails during the
+	// cleanup pass, simulating Desktop still holding the file open.
+	recordDir := filepath.Join(ccdOther, "install-bbb", testOrg)
+	if err := os.Chmod(recordDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(recordDir, 0700) })
+
+	if _, err := other.syncer.Push(ctx); err != nil {
+		t.Fatalf("other push: %v", err)
+	}
+
+	if _, err := store.Head(ctx, CCDSessionsPrefix+testOrg+"/local_abc.json"); err == nil {
+		t.Error("the forgotten record was resurrected in the bucket despite local cleanup failing")
+	}
+}
+
+// listFailingStorage fails List for one specific prefix, simulating a
+// transient failure isolated to that listing while everything else works.
+type listFailingStorage struct {
+	*mockStorage
+	failPrefix string
+}
+
+func (l *listFailingStorage) List(ctx context.Context, prefix string) ([]storage.ObjectInfo, error) {
+	if prefix == l.failPrefix {
+		return nil, fmt.Errorf("simulated transient listing failure")
+	}
+	return l.mockStorage.List(ctx, prefix)
+}
+
+// A transient failure listing tombstones must fail the CCD sync closed —
+// report an error and skip syncing CCD records this cycle — rather than
+// silently treat it as "no tombstones" and let a stale local copy of a
+// forgotten record resurrect it in the bucket.
+func TestPushFailsClosedWhenTombstoneListingFails(t *testing.T) {
+	store := newMockStorage()
+	owner, ccdOwner := newCCDMachine(t, store, "install-aaa")
+	other, ccdOther := newCCDMachine(t, store, "install-bbb")
+	ctx := context.Background()
+
+	writeCCDRecord(t, ccdOwner, "install-aaa", "local_abc.json", ccdRecord("local_abc", "Prod cutover", 1000))
+	writeFile(t, owner.claudeDir, "CLAUDE.md", "# a")
+	if _, err := owner.syncer.Push(ctx); err != nil {
+		t.Fatalf("owner push: %v", err)
+	}
+
+	writeFile(t, other.claudeDir, "CLAUDE.md", "# b")
+	if _, err := other.syncer.Pull(ctx); err != nil {
+		t.Fatalf("other pull: %v", err)
+	}
+	if got := readCCDRecordIfExists(ccdOther, "install-bbb", "local_abc.json"); got == "" {
+		t.Fatal("test setup is wrong: other machine never received the record")
+	}
+
+	if _, err := owner.syncer.ForgetCCDSession(ctx, "local_abc"); err != nil {
+		t.Fatalf("ForgetCCDSession: %v", err)
+	}
+
+	other.syncer.storage = &listFailingStorage{mockStorage: store, failPrefix: CCDTombstonesPrefix}
+
+	result, err := other.syncer.Push(ctx)
+	if err != nil {
+		t.Fatalf("Push itself should not fail, only report the CCD sync error: %v", err)
+	}
+	if len(result.Errors) == 0 {
+		t.Error("expected the tombstone listing failure to be reported as an error")
+	}
+	if _, err := store.Head(ctx, CCDSessionsPrefix+testOrg+"/local_abc.json"); err == nil {
+		t.Error("the forgotten record was resurrected in the bucket when tombstone listing failed")
 	}
 }
 

@@ -420,18 +420,24 @@ func purgeTombstonedLocalRecords(ccdDir string, tombstoned map[string]bool) {
 // A listing failure degrades to "no tombstones this cycle" rather than
 // blocking push or pull — the same best-effort convention as
 // ccdLocalRecords.
-func (s *Syncer) ccdTombstonedIDs(ctx context.Context) map[string]bool {
+func (s *Syncer) ccdTombstonedIDs(ctx context.Context) (map[string]bool, error) {
 	ids := make(map[string]bool)
 	objects, err := s.storage.List(ctx, CCDTombstonesPrefix)
 	if err != nil {
-		return ids
+		// Unlike ccdLocalRecords' best-effort convention, this must fail
+		// closed: silently treating a transient listing failure as "no
+		// tombstones" would let a machine that can't reach the tombstone
+		// list immediately re-upload or re-materialize a record
+		// ForgetCCDSession just permanently removed, breaking the
+		// documented guarantee.
+		return nil, fmt.Errorf("listing desktop session tombstones: %w", err)
 	}
 	for _, obj := range objects {
 		if id := strings.TrimPrefix(obj.Key, CCDTombstonesPrefix); id != "" {
 			ids[id] = true
 		}
 	}
-	return ids
+	return ids, nil
 }
 
 // ccdInstallDir picks the install directory pulled records are written into:
@@ -472,12 +478,21 @@ func (s *Syncer) pushCCDSessions(ctx context.Context, result *SyncResult) {
 		return
 	}
 
+	// Fail closed rather than treat a listing failure as "no tombstones":
+	// otherwise a transient error here would let this push resurrect a
+	// record ForgetCCDSession already removed.
+	tombstoned, err := s.ccdTombstonedIDs(ctx)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Errorf("ccd sessions: %w", err))
+		return
+	}
+
 	// Clean up any local copy of a record someone has permanently forgotten
 	// (see ForgetCCDSession) before uploading anything — otherwise a stale
 	// straggler left on this machine (possibly in an install directory
 	// ccdLocalRecords wouldn't even pick as the LWW winner) would resurrect
 	// the record in the bucket for every machine.
-	purgeTombstonedLocalRecords(ccdDir, s.ccdTombstonedIDs(ctx))
+	purgeTombstonedLocalRecords(ccdDir, tombstoned)
 
 	records, err := ccdLocalRecords(ccdDir)
 	if err != nil {
@@ -494,6 +509,14 @@ func (s *Syncer) pushCCDSessions(ctx context.Context, result *SyncResult) {
 		// A torn read (the app writes concurrently) must never become the
 		// bucket copy; skip and let the next sync retry a settled file.
 		if !json.Valid(raw) {
+			continue
+		}
+		// Checked again here, not just by the purge pass above: if removing
+		// this exact file failed there (Desktop still had it open, a
+		// permissions hiccup, anything), it would otherwise still be
+		// sitting on disk right now and get uploaded, resurrecting the
+		// very record just forgotten.
+		if sessionID, cliSessionID := ccdRecordSessionIDs(raw); tombstoned[sessionID] || tombstoned[cliSessionID] {
 			continue
 		}
 		// A pointer whose transcript this device doesn't sync would become a
@@ -564,7 +587,15 @@ func (s *Syncer) pullCCDSessions(ctx context.Context, result *SyncResult) {
 		return
 	}
 	syncedIDs := s.ccdSyncedSessionIDs()
-	tombstoned := s.ccdTombstonedIDs(ctx)
+
+	// Fail closed rather than treat a listing failure as "no tombstones":
+	// otherwise a transient error here would let this pull re-materialize
+	// a record ForgetCCDSession already removed.
+	tombstoned, err := s.ccdTombstonedIDs(ctx)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Errorf("ccd sessions: %w", err))
+		return
+	}
 
 	// A machine that only ever pulls (never pushes) would otherwise never
 	// notice a forgotten record once its remote object is gone — the loop
