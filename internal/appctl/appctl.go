@@ -301,19 +301,26 @@ type windowsProcess struct {
 	path string
 }
 
-// windowsDesktopProcesses returns every running process named name that has
-// a visible top-level window. The Claude Code CLI is also named "claude"
-// (Get-Process and taskkill /IM both match names case-insensitively on
-// Windows, so the default "Claude" name matches it too), but a CLI session
-// invoked in a terminal never has its own top-level window - the terminal
-// host owns that window handle, not the child process - which is what
-// distinguishes it from the Desktop GUI app. Returning PIDs (rather than
-// just a path) lets callers terminate exactly these verified processes via
-// taskkill /PID, never /IM, which would still match by name alone and so
-// could just as easily hit the CLI.
+// windowsDesktopProcesses returns every running process named name that
+// isn't the Claude Code CLI. The CLI is also named "claude" (Get-Process
+// and taskkill /IM both match names case-insensitively on Windows, so the
+// default "Claude" name matches it too), so matching by name alone isn't
+// enough. MainWindowHandle looked like the obvious way to tell them apart
+// (a CLI session in a terminal has no top-level window of its own) but
+// doesn't actually work: verified live against a real Store-installed
+// (MSIX) Claude Desktop, every one of its processes reports
+// MainWindowHandle 0, same as the CLI - Electron and packaged-app windows
+// often aren't owned the way that property expects. The executable's own
+// embedded version metadata is reliable instead: Desktop's ProductName is
+// "Claude", the CLI's is "Claude Code" (verified against a real install of
+// each). Excluding "Claude Code" rather than requiring an exact "Claude"
+// match also still works for a custom-branded Desktop build. Returning
+// PIDs (rather than just a path) lets callers terminate exactly these
+// verified processes via taskkill /PID, never /IM, which would still match
+// by name alone and so could just as easily hit the CLI.
 func windowsDesktopProcesses(run CommandRunner, name string) ([]windowsProcess, error) {
 	psCmd := fmt.Sprintf(
-		`Get-Process -Name '%s' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { "$($_.Id)`+"`t"+`$($_.Path)" }`,
+		`Get-Process -Name '%s' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Get-Item $_.Path -ErrorAction SilentlyContinue).VersionInfo.ProductName -ne 'Claude Code' } | ForEach-Object { "$($_.Id)`+"`t"+`$($_.Path)" }`,
 		strings.ReplaceAll(name, "'", "''"),
 	)
 	out, err := run("powershell", "-NoProfile", "-NonInteractive", "-Command", psCmd)

@@ -380,11 +380,17 @@ func TestStartWindows(t *testing.T) {
 	}
 }
 
-// windowsDesktopProcesses' own PowerShell probe must filter on
-// MainWindowHandle (what actually separates the GUI app from a CLI session
-// in a terminal) - this guards the command text itself, since the fake
-// runner can't exercise real PowerShell/Get-Process semantics.
-func TestWindowsDesktopProcesses_FiltersByMainWindowHandle(t *testing.T) {
+// windowsDesktopProcesses' own PowerShell probe must filter on the
+// executable's ProductName metadata - this guards the command text itself,
+// since the fake runner can't exercise real PowerShell/Get-Process/Get-Item
+// semantics.
+//
+// MainWindowHandle looked like the right way to exclude the Claude Code
+// CLI, but doesn't actually work: verified live against a real
+// Store-installed Claude Desktop, every one of its processes reports
+// MainWindowHandle 0. This guards against reintroducing it; the probe must
+// filter on the executable's own ProductName metadata instead.
+func TestWindowsDesktopProcesses_ExcludesCLIByProductName(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("powershell", []byte(windowsProcLine("1234", `C:\Program Files\Claude\Claude.exe`)), nil)
 
@@ -392,8 +398,11 @@ func TestWindowsDesktopProcesses_FiltersByMainWindowHandle(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	joined := strings.Join(f.calls[0].args, " ")
-	if !strings.Contains(joined, "MainWindowHandle") {
-		t.Fatalf("expected the probe to filter on MainWindowHandle, got %q", joined)
+	if !strings.Contains(joined, "ProductName") || !strings.Contains(joined, "Claude Code") {
+		t.Fatalf("expected the probe to filter on ProductName != 'Claude Code', got %q", joined)
+	}
+	if strings.Contains(joined, "MainWindowHandle") {
+		t.Fatalf("MainWindowHandle doesn't reliably distinguish Desktop from the CLI (verified against a real MSIX install) and must not be used: %q", joined)
 	}
 }
 
