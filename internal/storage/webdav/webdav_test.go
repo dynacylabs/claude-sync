@@ -139,7 +139,7 @@ func TestSerializeTLSHandshakes_BlocksOnConcurrentHandshake(t *testing.T) {
 	dial := serializeTLSHandshakes(nil, tlsConfig)
 	addr := strings.TrimPrefix(server.URL, "https://")
 
-	tlsHandshakeMu.Lock()
+	tlsHandshakeSem <- struct{}{}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -151,16 +151,51 @@ func TestSerializeTLSHandshakes_BlocksOnConcurrentHandshake(t *testing.T) {
 
 	select {
 	case <-done:
-		t.Fatal("dial completed while the handshake mutex was already held - handshakes are not serialized")
+		t.Fatal("dial completed while the handshake semaphore was already held - handshakes are not serialized")
 	case <-time.After(150 * time.Millisecond):
-		// Still blocked on the mutex, as expected.
+		// Still blocked on the semaphore, as expected.
 	}
 
-	tlsHandshakeMu.Unlock()
+	<-tlsHandshakeSem
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("dial never completed after the handshake mutex was released")
+		t.Fatal("dial never completed after the handshake semaphore was released")
+	}
+}
+
+// A dial whose context is canceled while waiting for the handshake
+// semaphore must unwind on that cancellation instead of staying blocked
+// until an unrelated stalled handshake finishes - a plain sync.Mutex can't
+// be acquired with a context, which is why this uses a channel semaphore.
+func TestSerializeTLSHandshakes_UnblocksOnContextCancellation(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	tlsConfig := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	dial := serializeTLSHandshakes(nil, tlsConfig)
+	addr := strings.TrimPrefix(server.URL, "https://")
+
+	tlsHandshakeSem <- struct{}{}
+	defer func() { <-tlsHandshakeSem }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := dial(ctx, "tcp", addr)
+		done <- err
+	}()
+
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected an error once the context was canceled while waiting for the handshake semaphore")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dial did not unblock after its context was canceled - it waited on the semaphore unconditionally")
 	}
 }
 
