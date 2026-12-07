@@ -301,8 +301,10 @@ func TestStopLinux_GracefulQuitSucceeds(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil) // initial
 	f.queue("readlink", []byte("/usr/bin/claude-desktop\n"), nil)
-	f.queue("pkill", nil, nil)     // SIGTERM
-	f.queue("ps", []byte(""), nil) // poll: exited
+	f.queue("sh", []byte("claude-desktop\n--no-sandbox\n"), nil) // cmdline
+	f.queue("sh", []byte("DISPLAY=:1\nHOME=/home/user\n"), nil)  // environ
+	f.queue("pkill", nil, nil)                                   // SIGTERM
+	f.queue("ps", []byte(""), nil)                               // poll: exited
 
 	h, err := stopLinux(f.run, noSleep, "claude-desktop")
 	if err != nil {
@@ -310,6 +312,12 @@ func TestStopLinux_GracefulQuitSucceeds(t *testing.T) {
 	}
 	if !h.running || h.exePath != "/usr/bin/claude-desktop" {
 		t.Fatalf("unexpected handle: %+v", h)
+	}
+	if got := strings.Join(h.args, ","); got != "--no-sandbox" {
+		t.Fatalf("args = %q, want [--no-sandbox]", got)
+	}
+	if got := strings.Join(h.env, ","); got != "DISPLAY=:1,HOME=/home/user" {
+		t.Fatalf("env = %q, want [DISPLAY=:1 HOME=/home/user]", got)
 	}
 	if f.countCalls("pkill") != 1 {
 		t.Fatalf("should not force-kill after a clean graceful quit")
@@ -321,6 +329,8 @@ func TestStopLinux_ForceKillNeeded(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil)
 	f.queue("readlink", []byte("/usr/bin/claude-desktop\n"), nil)
+	f.queue("sh", []byte("claude-desktop\n"), nil)                    // cmdline
+	f.queue("sh", []byte("DISPLAY=:1\n"), nil)                        // environ
 	f.queue("pkill", nil, nil)                                        // SIGTERM
 	f.queue("ps", []byte(psLine("456", "Sl", "claude-desktop")), nil) // poll: still running
 	f.queue("pkill", nil, nil)                                        // SIGKILL
@@ -352,10 +362,12 @@ func TestStopLinux_IgnoresZombiesAfterForceKill(t *testing.T) {
 	zombie := psLine("1811", "Z", "claude-desktop")
 	f.queue("ps", []byte(live+"\n"+zombie), nil) // initial: live + stray zombies from earlier runs
 	f.queue("readlink", []byte("/usr/lib/claude-desktop-unofficial/claude-desktop\n"), nil)
-	f.queue("pkill", nil, nil)                   // SIGTERM
-	f.queue("ps", []byte(live+"\n"+zombie), nil) // poll: live one hasn't exited yet
-	f.queue("pkill", nil, nil)                   // SIGKILL
-	f.queue("ps", []byte(zombie), nil)           // verify: live one is dead, zombie lingers forever
+	f.queue("sh", []byte("claude-desktop\n"), nil) // cmdline
+	f.queue("sh", []byte("DISPLAY=:1\n"), nil)     // environ
+	f.queue("pkill", nil, nil)                     // SIGTERM
+	f.queue("ps", []byte(live+"\n"+zombie), nil)   // poll: live one hasn't exited yet
+	f.queue("pkill", nil, nil)                     // SIGKILL
+	f.queue("ps", []byte(zombie), nil)             // verify: live one is dead, zombie lingers forever
 
 	h, err := stopLinux(f.run, noSleep, "claude-desktop")
 	if err != nil {
@@ -377,6 +389,8 @@ func TestStopLinux_PicksLivePIDNotZombieForExePath(t *testing.T) {
 	f := newFakeRunner()
 	f.queue("ps", []byte(zombie+"\n"+live), nil)
 	f.queue("readlink", []byte("/usr/lib/claude-desktop-unofficial/claude-desktop\n"), nil)
+	f.queue("sh", []byte("claude-desktop\n"), nil)
+	f.queue("sh", []byte("DISPLAY=:1\n"), nil)
 	f.queue("pkill", nil, nil)
 	f.queue("ps", []byte(""), nil)
 
@@ -403,8 +417,8 @@ func TestStartLinux_NoExePath(t *testing.T) {
 func TestStartLinux(t *testing.T) {
 	h := &Handle{running: true, processName: "claude-desktop", exePath: "/usr/bin/claude-desktop"}
 	var launched string
-	launch := func(name string, args ...string) error {
-		launched = name
+	launch := func(path string, args []string, env []string) error {
+		launched = path
 		if len(args) != 0 {
 			t.Fatalf("expected no args, got %v", args)
 		}
@@ -416,6 +430,41 @@ func TestStartLinux(t *testing.T) {
 	}
 	if launched != h.exePath {
 		t.Fatalf("launched %q, want %q", launched, h.exePath)
+	}
+}
+
+// TestStartLinux_ReplaysCapturedArgsAndEnv guards the fix for the bug found
+// live on jumpbox: relaunching with the bare resolved exe path and
+// claude-sync's own environment failed instantly (missing DISPLAY, missing
+// the sandbox flags the app's launcher script builds dynamically), even
+// though the kill itself succeeded. Start must replay what Stop captured
+// from the live process, not launch bare.
+func TestStartLinux_ReplaysCapturedArgsAndEnv(t *testing.T) {
+	h := &Handle{
+		running:     true,
+		processName: "claude-desktop",
+		exePath:     "/usr/lib/claude-desktop-unofficial/claude-desktop",
+		args:        []string{"--no-sandbox", "--disable-gpu"},
+		env:         []string{"DISPLAY=:1", "HOME=/home/user"},
+	}
+	var gotPath string
+	var gotArgs, gotEnv []string
+	launch := func(path string, args []string, env []string) error {
+		gotPath, gotArgs, gotEnv = path, args, env
+		return nil
+	}
+
+	if err := startLinux(launch, h); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotPath != h.exePath {
+		t.Fatalf("path = %q, want %q", gotPath, h.exePath)
+	}
+	if strings.Join(gotArgs, ",") != "--no-sandbox,--disable-gpu" {
+		t.Fatalf("args = %v, want the captured args replayed exactly", gotArgs)
+	}
+	if strings.Join(gotEnv, ",") != "DISPLAY=:1,HOME=/home/user" {
+		t.Fatalf("env = %v, want the captured env replayed exactly", gotEnv)
 	}
 }
 

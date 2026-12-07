@@ -35,15 +35,24 @@ type CommandRunner func(name string, args ...string) ([]byte, error)
 
 // Launcher starts a command without waiting for it to exit - used only for
 // the Linux relaunch path, which execs the captured binary directly rather
-// than handing off to an OS "open this app" helper.
-type Launcher func(name string, args ...string) error
+// than handing off to an OS "open this app" helper. env replaces the
+// child's environment entirely when non-empty, so a GUI app that depends
+// on session state it can't rediscover on its own - DISPLAY, WAYLAND_DISPLAY,
+// DBUS_SESSION_BUS_ADDRESS - gets back the environment it actually had
+// instead of whatever claude-sync itself happened to be running under
+// (e.g. a plain, non-graphical SSH session).
+type Launcher func(path string, args []string, env []string) error
 
 func realRunner(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).CombinedOutput()
 }
 
-func realLauncher(name string, args ...string) error {
-	return exec.Command(name, args...).Start()
+func realLauncher(path string, args []string, env []string) error {
+	cmd := exec.Command(path, args...)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	return cmd.Start()
 }
 
 const (
@@ -63,7 +72,9 @@ var maxPolls = int(gracePeriod / pollInterval)
 type Handle struct {
 	running     bool
 	processName string
-	exePath     string // resolved relaunch path; used on windows/linux, not darwin
+	exePath     string   // resolved relaunch path; used on windows/linux, not darwin
+	args        []string // linux only: the live process's own argv[1:], captured so Start replays it faithfully
+	env         []string // linux only: the live process's own environment, captured for the same reason
 }
 
 // Stop shuts down any running Claude Desktop process: gracefully first,
@@ -257,6 +268,8 @@ func stopLinux(run CommandRunner, sleep func(time.Duration), name string) (*Hand
 		return &Handle{running: false}, nil
 	}
 	exePath := readlinkExe(run, pids[0])
+	args := procArgs(run, pids[0])
+	env := procEnviron(run, pids[0])
 
 	_, _ = run("pkill", "-TERM", "-x", name)
 
@@ -275,14 +288,14 @@ func stopLinux(run CommandRunner, sleep func(time.Duration), name string) (*Hand
 		}
 	}
 
-	return &Handle{running: true, processName: name, exePath: exePath}, nil
+	return &Handle{running: true, processName: name, exePath: exePath, args: args, env: env}, nil
 }
 
 func startLinux(launch Launcher, h *Handle) error {
 	if h.exePath == "" {
 		return fmt.Errorf("no executable path captured for %s, cannot relaunch", h.processName)
 	}
-	return launch(h.exePath)
+	return launch(h.exePath, h.args, h.env)
 }
 
 // readlinkExe best-effort resolves /proc/<pid>/exe. A failure here (e.g.
@@ -297,4 +310,43 @@ func readlinkExe(run CommandRunner, pid string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// procArgs best-effort returns the live process's own argv[1:] from
+// /proc/<pid>/cmdline, so Start relaunches it with the same flags it was
+// actually running with (e.g. the sandbox/display flags an Electron
+// launcher script builds dynamically) rather than bare.
+func procArgs(run CommandRunner, pid string) []string {
+	cmdline := readProcNulList(run, pid, "cmdline")
+	if len(cmdline) <= 1 {
+		return nil
+	}
+	return cmdline[1:]
+}
+
+// procEnviron best-effort returns the live process's own environment from
+// /proc/<pid>/environ, so Start relaunches it with the session state (e.g.
+// DISPLAY) it actually had, not whatever claude-sync itself happens to be
+// running under.
+func procEnviron(run CommandRunner, pid string) []string {
+	return readProcNulList(run, pid, "environ")
+}
+
+// readProcNulList best-effort reads a NUL-separated /proc/<pid>/<field>
+// file (cmdline or environ) and splits it into its component strings. A
+// failure here (e.g. permissions, or the process already gone) just means
+// Start relaunches with less fidelity - it never blocks stopping Desktop.
+func readProcNulList(run CommandRunner, pid, field string) []string {
+	if _, err := strconv.Atoi(pid); err != nil {
+		return nil
+	}
+	out, err := run("sh", "-c", fmt.Sprintf("tr '\\0' '\\n' < /proc/%s/%s", pid, field))
+	if err != nil {
+		return nil
+	}
+	lines := strings.Split(string(out), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
 }
