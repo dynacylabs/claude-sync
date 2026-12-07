@@ -88,6 +88,31 @@ func MergeHistoryPayloads(local, remote []byte) (merged []byte, addedLines [][]b
 	return buf.Bytes(), addedLines, nil
 }
 
+// filterLinesAlreadyPresent drops any line already present (trimmed-equal,
+// the same rule MergeHistoryPayloads's own dedup uses) in current, returning
+// only the ones still missing. mergeHistoryForPush and pullMergeHistory both
+// compute addedLines from a local snapshot that can go stale during a
+// network round-trip (push) or even just the CPU time merging takes (pull):
+// if a live Claude Code session appends one of those same remote lines on
+// its own before this runs, appending it again from addedLines would
+// permanently duplicate it. Calling this against a just-reread current
+// immediately before the append closes that window.
+func filterLinesAlreadyPresent(current []byte, lines [][]byte) ([][]byte, error) {
+	present := make(map[string]bool)
+	if err := forEachLine(bytes.NewReader(current), func(line []byte) {
+		present[string(line)] = true
+	}); err != nil {
+		return nil, err
+	}
+	var kept [][]byte
+	for _, line := range lines {
+		if !present[string(line)] {
+			kept = append(kept, line)
+		}
+	}
+	return kept, nil
+}
+
 // appendHistoryLines appends lines to the history file with O_APPEND, never
 // truncating or rewriting existing content: lines a live Claude Code session
 // appends concurrently are preserved, and a crash mid-append can at worst

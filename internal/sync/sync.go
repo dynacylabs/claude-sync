@@ -30,6 +30,41 @@ import (
 
 const defaultWorkers = 10
 
+// largeObjectThreshold marks a file/object as "large" for the purpose of
+// bounding concurrent memory use.
+const largeObjectThreshold = 50 * 1024 * 1024 // 50MB
+
+// largeObjectConcurrency caps how many large objects (see
+// largeObjectThreshold) this process downloads or uploads at once,
+// independent of defaultWorkers. Streaming (see downloadDecrypted) bounds
+// any single fetch to roughly one copy of the object's plaintext, but
+// defaultWorkers lets up to 10 run at once — a bucket holding several
+// multi-gigabyte transcripts could otherwise drive ~10x maxDecompressedSize
+// of simultaneous allocations and OOM the process. Small files are far more
+// common and are not worth serializing, so only objects at or above the
+// threshold acquire this separate, much smaller semaphore.
+const largeObjectConcurrency = 2
+
+// largeObjectSem is package-level rather than a Syncer field: a single
+// claude-sync invocation only ever runs one push or pull at a time, so a
+// process-wide bound gives the same guarantee without threading a field
+// through every Syncer constructor (including the raw struct literals tests
+// use).
+var largeObjectSem = make(chan struct{}, largeObjectConcurrency)
+
+// withLargeObjectLimit runs fn, first acquiring a slot in largeObjectSem when
+// size is at or above largeObjectThreshold. Smaller objects run ungated, so
+// the existing defaultWorkers-wide parallelism is unaffected for the common
+// case of many small files.
+func withLargeObjectLimit(size int64, fn func() error) error {
+	if size < largeObjectThreshold {
+		return fn()
+	}
+	largeObjectSem <- struct{}{}
+	defer func() { <-largeObjectSem }()
+	return fn()
+}
+
 // conflictArtifactRe matches only this tool's own conflict artifacts
 // (<name>.conflict.<yyyymmdd>-<hhmmss>, the format handleConflict writes),
 // never user files that merely contain ".conflict." in their names. The
@@ -163,7 +198,17 @@ func NewSyncer(cfg *config.Config, quiet bool) (*Syncer, error) {
 // NewSyncerWith creates a Syncer with pre-built dependencies (for testing).
 func NewSyncerWith(cfg *config.Config, store storage.Storage, enc *crypto.Encryptor, state *SyncState, claudeDir string, quiet bool) *Syncer {
 	homeDir, _ := os.UserHomeDir()
-	mapper, _ := NewPathMapper(homeDir, cfg.PathMap)
+	mapper, err := NewPathMapper(homeDir, cfg.PathMap)
+	if err != nil {
+		// This constructor has no error return — every caller (all tests)
+		// expects a plain *Syncer — but ccdsessions.go dereferences s.paths
+		// unconditionally, so a nil mapper here would panic on any push or
+		// pull that touches a desktop session record. Fall back to a
+		// mapper with no custom path_map entries (just the automatic HOME
+		// mapping), which NewPathMapper cannot itself fail to build,
+		// instead of ever leaving paths nil.
+		mapper, _ = NewPathMapper(homeDir, nil)
+	}
 	return &Syncer{
 		storage:   store,
 		encryptor: enc,
@@ -290,7 +335,10 @@ func (s *Syncer) Push(ctx context.Context) (*SyncResult, error) {
 					Total:   total,
 				})
 
-				if err := s.uploadFile(ctx, change.Path); err != nil {
+				err := withLargeObjectLimit(change.LocalSize, func() error {
+					return s.uploadFile(ctx, change.Path)
+				})
+				if err != nil {
 					if errors.Is(err, errSkipUpload) {
 						// Deliberate inaction, not a failure: the file is
 						// neither uploaded nor errored.
@@ -514,7 +562,10 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 					}
 				}
 
-				if err := s.downloadFile(ctx, task.localPath, task.remoteObj.Key, mtime); err != nil {
+				err := withLargeObjectLimit(task.remoteObj.Size, func() error {
+					return s.downloadFile(ctx, task.localPath, task.remoteObj.Key, mtime)
+				})
+				if err != nil {
 					s.progress(ProgressEvent{
 						Action: "download",
 						Path:   task.localPath,
@@ -741,17 +792,35 @@ func (s *Syncer) mergeHistoryForPush(ctx context.Context, relativePath, fullPath
 		return local, nil
 	}
 
+	// Reconcile against the file's current content immediately before
+	// appending: `local` was read before this function's network
+	// round-trip (Head + fetchDecoded) started, so a live Claude Code
+	// session can have appended one of these same remote lines on its own
+	// in the meantime. Appending it again from addedLines would
+	// permanently duplicate it.
+	current, err := os.ReadFile(fullPath)
+	if err != nil {
+		return nil, fmt.Errorf("re-reading history before append: %w", err)
+	}
+	addedLines, err = filterLinesAlreadyPresent(current, addedLines)
+	if err != nil {
+		return nil, fmt.Errorf("checking history before append: %w", err)
+	}
+	if len(addedLines) == 0 {
+		return current, nil
+	}
+
 	if err := appendHistoryLines(fullPath, addedLines); err != nil {
 		return nil, fmt.Errorf("appending merged history: %w", err)
 	}
 
-	// Re-read instead of returning the pre-append `local` snapshot plus
-	// addedLines: a live Claude Code session can append its own line
-	// between the initial read and this point, and that line must be part
-	// of what gets uploaded now or it is missing from the bucket until the
-	// next push happens to run (and lost entirely if the process crashes
-	// first — it is never lost from this file, only from this upload,
-	// since appendHistoryLines only ever appends).
+	// Re-read instead of returning `current` plus addedLines: a live
+	// Claude Code session can append its own (different) line between the
+	// reconcile above and this point, and that line must be part of what
+	// gets uploaded now or it is missing from the bucket until the next
+	// push happens to run (and lost entirely if the process crashes first
+	// — it is never lost from this file, only from this upload, since
+	// appendHistoryLines only ever appends).
 	final, err := os.ReadFile(fullPath)
 	if err != nil {
 		return nil, fmt.Errorf("re-reading history after merge: %w", err)
@@ -783,6 +852,22 @@ func (s *Syncer) pullMergeHistory(ctx context.Context, relativePath string, remo
 	if len(addedLines) == 0 {
 		// Local is already a superset; if it differs from state the next push
 		// will publish it.
+		return false, nil
+	}
+
+	// Reconcile against the file's current content immediately before
+	// appending — the same race mergeHistoryForPush guards against, just
+	// with a much smaller window (no network call between the read above
+	// and here, only the merge computation itself).
+	current, err := os.ReadFile(fullPath)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	addedLines, err = filterLinesAlreadyPresent(current, addedLines)
+	if err != nil {
+		return false, err
+	}
+	if len(addedLines) == 0 {
 		return false, nil
 	}
 

@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // decryptAndDecompress streams decrypt -> (optional) decompress instead of
@@ -62,6 +65,47 @@ func TestDecryptAndDecompressEnforcesLimit(t *testing.T) {
 
 	if _, err := machine.syncer.decryptAndDecompress(bytes.NewReader(encrypted), 10); err == nil {
 		t.Error("expected an error when decrypted size exceeds the limit")
+	}
+}
+
+// withLargeObjectLimit must cap how many large objects run at once,
+// independent of the much larger defaultWorkers pool, so a bucket full of
+// multi-gigabyte transcripts can't multiply peak memory by defaultWorkers.
+// Small objects must bypass the gate entirely and run with full
+// parallelism.
+func TestWithLargeObjectLimitCapsLargeConcurrencyNotSmall(t *testing.T) {
+	const workers = defaultWorkers // more than largeObjectConcurrency
+
+	runAndMeasurePeakConcurrency := func(size int64) int32 {
+		var current, peak int32
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = withLargeObjectLimit(size, func() error {
+					n := atomic.AddInt32(&current, 1)
+					for {
+						p := atomic.LoadInt32(&peak)
+						if n <= p || atomic.CompareAndSwapInt32(&peak, p, n) {
+							break
+						}
+					}
+					time.Sleep(20 * time.Millisecond)
+					atomic.AddInt32(&current, -1)
+					return nil
+				})
+			}()
+		}
+		wg.Wait()
+		return atomic.LoadInt32(&peak)
+	}
+
+	if peak := runAndMeasurePeakConcurrency(largeObjectThreshold); peak > largeObjectConcurrency {
+		t.Errorf("peak concurrency for large objects = %d, want <= %d", peak, largeObjectConcurrency)
+	}
+	if peak := runAndMeasurePeakConcurrency(largeObjectThreshold - 1); peak != workers {
+		t.Errorf("peak concurrency for small objects = %d, want all %d to run unthrottled", peak, workers)
 	}
 }
 
