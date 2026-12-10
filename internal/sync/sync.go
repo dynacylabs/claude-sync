@@ -149,6 +149,22 @@ func (s *Syncer) isExcluded(relPath string) bool {
 	return s.cfg.IsExcluded(relPath)
 }
 
+// isPushExcluded reports whether relPath should be skipped by push (Exclude
+// plus this machine's PushExclude). Used by every operation that uploads or
+// reports on what would be uploaded: Push, Status, MigratePaths, and Diff's
+// local-file side.
+func (s *Syncer) isPushExcluded(relPath string) bool {
+	return s.cfg.IsPushExcluded(relPath)
+}
+
+// isPullExcluded reports whether relPath should be skipped by pull (Exclude
+// plus this machine's PullExclude). Used by every operation that downloads
+// or reports on what would be downloaded: Pull, PreviewPull, and
+// buildRemoteMap (shared by both, plus Diff's remote-file side).
+func (s *Syncer) isPullExcluded(relPath string) bool {
+	return s.cfg.IsPullExcluded(relPath)
+}
+
 // syncPaths returns the set of ~/.claude paths to sync, honoring both the
 // configured scope ("full" by default, or "sessions" for portable data only)
 // and any sync_paths override, with scope acting as a ceiling.
@@ -179,7 +195,7 @@ func (s *Syncer) Push(ctx context.Context) (*SyncResult, error) {
 
 	s.progress(ProgressEvent{Action: "scan", Path: "Detecting changes..."})
 
-	changes, err := s.state.DetectChanges(s.claudeDir, s.syncPaths(), s.isExcluded)
+	changes, err := s.state.DetectChanges(s.claudeDir, s.syncPaths(), s.isPushExcluded)
 	if err != nil {
 		return nil, fmt.Errorf("failed to detect changes: %w", err)
 	}
@@ -306,7 +322,7 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 	}
 
 	// Get current local files
-	localFiles, err := GetLocalFiles(s.claudeDir, s.syncPaths(), s.isExcluded)
+	localFiles, err := GetLocalFiles(s.claudeDir, s.syncPaths(), s.isPullExcluded)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get local files: %w", err)
 	}
@@ -418,7 +434,7 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 }
 
 func (s *Syncer) Status(ctx context.Context) ([]FileChange, error) {
-	return s.state.DetectChanges(s.claudeDir, s.syncPaths(), s.isExcluded)
+	return s.state.DetectChanges(s.claudeDir, s.syncPaths(), s.isPushExcluded)
 }
 
 func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
@@ -648,8 +664,11 @@ func (s *Syncer) buildRemoteMap(remoteObjects []storage.ObjectInfo) (remoteFiles
 		if strings.HasPrefix(localPath, "_metadata/") {
 			continue
 		}
-		// Skip excluded paths
-		if s.isExcluded(localPath) {
+		// Skip excluded paths. buildRemoteMap is shared by Pull, PreviewPull,
+		// and Diff's remote-file side, so this always reflects pull
+		// eligibility — a path push-excluded only (not pull-excluded) still
+		// shows up here, since another machine could have pushed it.
+		if s.isPullExcluded(localPath) {
 			continue
 		}
 		if existing, dup := remoteFiles[localPath]; dup {
@@ -707,7 +726,7 @@ func (s *Syncer) PreviewPull(ctx context.Context) (*PullPreview, error) {
 	remoteFiles, _ := s.buildRemoteMap(remoteObjects)
 
 	// Get current local files
-	localFiles, err := GetLocalFiles(s.claudeDir, s.syncPaths(), s.isExcluded)
+	localFiles, err := GetLocalFiles(s.claudeDir, s.syncPaths(), s.isPullExcluded)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get local files: %w", err)
 	}
@@ -785,8 +804,11 @@ type DiffEntry struct {
 func (s *Syncer) Diff(ctx context.Context) ([]DiffEntry, error) {
 	var entries []DiffEntry
 
-	// Get local files
-	localFiles, err := GetLocalFiles(s.claudeDir, s.syncPaths(), s.isExcluded)
+	// Get local files. Push-exclude here and (via buildRemoteMap)
+	// pull-exclude on the remote side below, so this reports exactly what
+	// Push and Pull would each actually see — not a third, independent
+	// notion of "excluded."
+	localFiles, err := GetLocalFiles(s.claudeDir, s.syncPaths(), s.isPushExcluded)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get local files: %w", err)
 	}

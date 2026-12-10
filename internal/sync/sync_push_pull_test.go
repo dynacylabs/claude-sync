@@ -530,6 +530,174 @@ func TestPushThenPullRoundTrip(t *testing.T) {
 	}
 }
 
+// TestPullExcludeBacksUpLocalSessionWithoutCluttingOtherMachine is the exact
+// workflow PullExclude/PushExclude exist for: a session meant to stay local
+// to the machine that created it (e.g. one needing hardware only that
+// machine has) should still be backed up by pushing it, but other machines
+// shouldn't have to receive a copy they'll never use. Device A pushes with
+// no exclude of its own; Device B's own PullExclude is what keeps the
+// session off Device B specifically, without touching Device A's push at
+// all or blocking Device B from pulling anything else.
+func TestPullExcludeBacksUpLocalSessionWithoutCluttingOtherMachine(t *testing.T) {
+	tmpDir := t.TempDir()
+	stateDir := filepath.Join(tmpDir, "shared-state")
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatalf("Failed to create state dir: %v", err)
+	}
+	keyPath := filepath.Join(stateDir, "age-key.txt")
+	if err := crypto.GenerateKeyFromPassphrase(keyPath, "pull-exclude-test"); err != nil {
+		t.Fatalf("Failed to generate key: %v", err)
+	}
+	enc, err := crypto.NewEncryptor(keyPath)
+	if err != nil {
+		t.Fatalf("Failed to create encryptor: %v", err)
+	}
+	sharedStore := newMockStorage()
+
+	// Device A (e.g. the Windows laptop): no exclude configured at all -
+	// it pushes everything, including the local-only session.
+	deviceADir := filepath.Join(tmpDir, "deviceA", ".claude")
+	deviceAStateDir := filepath.Join(tmpDir, "deviceA", ".claude-sync")
+	if err := os.MkdirAll(deviceADir, 0755); err != nil {
+		t.Fatalf("Failed to create deviceA claude dir: %v", err)
+	}
+	if err := os.MkdirAll(deviceAStateDir, 0700); err != nil {
+		t.Fatalf("Failed to create deviceA state dir: %v", err)
+	}
+	stateA, _ := LoadStateFromDir(deviceAStateDir)
+	syncerA := &Syncer{
+		storage:   sharedStore,
+		encryptor: enc,
+		state:     stateA,
+		claudeDir: deviceADir,
+		quiet:     true,
+		cfg:       &config.Config{},
+	}
+
+	writeFile(t, deviceADir, "CLAUDE.md", "# Shared config")
+	writeFile(t, deviceADir, "projects/local-only-bluetooth-tool/session.jsonl", `{"type":"user"}`)
+
+	ctx := context.Background()
+	resultA, err := syncerA.Push(ctx)
+	if err != nil {
+		t.Fatalf("Device A push failed: %v", err)
+	}
+	if len(resultA.Uploaded) != 2 {
+		t.Fatalf("Device A expected 2 uploads (nothing excluded on this machine), got %d: %v", len(resultA.Uploaded), resultA.Uploaded)
+	}
+
+	// Device B (e.g. jumpbox): pull_exclude keeps the local-only session off
+	// this machine specifically, without needing Device A to know about it.
+	deviceBDir := filepath.Join(tmpDir, "deviceB", ".claude")
+	deviceBStateDir := filepath.Join(tmpDir, "deviceB", ".claude-sync")
+	if err := os.MkdirAll(deviceBDir, 0755); err != nil {
+		t.Fatalf("Failed to create deviceB claude dir: %v", err)
+	}
+	if err := os.MkdirAll(deviceBStateDir, 0700); err != nil {
+		t.Fatalf("Failed to create deviceB state dir: %v", err)
+	}
+	stateB, _ := LoadStateFromDir(deviceBStateDir)
+	syncerB := &Syncer{
+		storage:   sharedStore,
+		encryptor: enc,
+		state:     stateB,
+		claudeDir: deviceBDir,
+		quiet:     true,
+		cfg: &config.Config{
+			PullExclude: []string{"projects/local-only-bluetooth-tool/**"},
+		},
+	}
+
+	resultB, err := syncerB.Pull(ctx)
+	if err != nil {
+		t.Fatalf("Device B pull failed: %v", err)
+	}
+	if len(resultB.Downloaded) != 1 {
+		t.Fatalf("Device B expected exactly 1 download (CLAUDE.md only), got %d: %v", len(resultB.Downloaded), resultB.Downloaded)
+	}
+	if got := readFile(t, deviceBDir, "CLAUDE.md"); got != "# Shared config" {
+		t.Errorf("CLAUDE.md mismatch: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(deviceBDir, "projects/local-only-bluetooth-tool/session.jsonl")); !os.IsNotExist(err) {
+		t.Errorf("the local-only session should not have been pulled onto Device B, stat err = %v", err)
+	}
+
+	// The session was still genuinely backed up - it exists in the shared
+	// store, Device B's config just chose not to download it.
+	if _, err := sharedStore.Head(ctx, "projects/local-only-bluetooth-tool/session.jsonl.age"); err != nil {
+		t.Errorf("expected the local-only session to still be backed up in remote storage: %v", err)
+	}
+}
+
+// TestPushExcludeStopsUploadButNotPull covers the other direction:
+// PushExclude only stops this machine from uploading matching paths. It
+// must not stop this same machine from pulling a copy down (e.g. one
+// pushed earlier, before the exclude was configured, by a different
+// machine) - only from pushing its own local changes back up afterward.
+func TestPushExcludeStopsUploadButNotPull(t *testing.T) {
+	tmpDir := t.TempDir()
+	stateDir := filepath.Join(tmpDir, "shared-state")
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatalf("Failed to create state dir: %v", err)
+	}
+	keyPath := filepath.Join(stateDir, "age-key.txt")
+	if err := crypto.GenerateKeyFromPassphrase(keyPath, "push-exclude-test"); err != nil {
+		t.Fatalf("Failed to generate key: %v", err)
+	}
+	enc, err := crypto.NewEncryptor(keyPath)
+	if err != nil {
+		t.Fatalf("Failed to create encryptor: %v", err)
+	}
+	sharedStore := newMockStorage()
+
+	// Device A pushes a file with no exclude of its own.
+	deviceADir := filepath.Join(tmpDir, "deviceA", ".claude")
+	deviceAStateDir := filepath.Join(tmpDir, "deviceA", ".claude-sync")
+	_ = os.MkdirAll(deviceADir, 0755)
+	_ = os.MkdirAll(deviceAStateDir, 0700)
+	stateA, _ := LoadStateFromDir(deviceAStateDir)
+	syncerA := &Syncer{
+		storage: sharedStore, encryptor: enc, state: stateA, claudeDir: deviceADir, quiet: true, cfg: &config.Config{},
+	}
+	writeFile(t, deviceADir, "projects/shared-work/session.jsonl", `{"type":"user"}`)
+	ctx := context.Background()
+	if _, err := syncerA.Push(ctx); err != nil {
+		t.Fatalf("Device A push failed: %v", err)
+	}
+
+	// Device B has a push_exclude for that same path (e.g. it only wants to
+	// consume it, never publish its own copy back) but no pull_exclude, so
+	// it still pulls it down.
+	deviceBDir := filepath.Join(tmpDir, "deviceB", ".claude")
+	deviceBStateDir := filepath.Join(tmpDir, "deviceB", ".claude-sync")
+	_ = os.MkdirAll(deviceBDir, 0755)
+	_ = os.MkdirAll(deviceBStateDir, 0700)
+	stateB, _ := LoadStateFromDir(deviceBStateDir)
+	syncerB := &Syncer{
+		storage: sharedStore, encryptor: enc, state: stateB, claudeDir: deviceBDir, quiet: true,
+		cfg: &config.Config{PushExclude: []string{"projects/shared-work/**"}},
+	}
+
+	resultB, err := syncerB.Pull(ctx)
+	if err != nil {
+		t.Fatalf("Device B pull failed: %v", err)
+	}
+	if len(resultB.Downloaded) != 1 {
+		t.Fatalf("push_exclude must not block pulling: expected 1 download, got %d: %v", len(resultB.Downloaded), resultB.Downloaded)
+	}
+
+	// Device B modifies its local copy and pushes - push_exclude must skip
+	// uploading it, leaving the remote object exactly as Device A wrote it.
+	writeFile(t, deviceBDir, "projects/shared-work/session.jsonl", `{"type":"user","edited_locally":true}`)
+	resultB2, err := syncerB.Push(ctx)
+	if err != nil {
+		t.Fatalf("Device B push failed: %v", err)
+	}
+	if len(resultB2.Uploaded) != 0 {
+		t.Errorf("push_exclude should have skipped this file, but it was uploaded: %v", resultB2.Uploaded)
+	}
+}
+
 func TestConflictCreatesConflictFile(t *testing.T) {
 	env := setupTestEnv(t)
 	ctx := context.Background()
