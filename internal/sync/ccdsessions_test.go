@@ -621,7 +621,7 @@ func TestCCDPushSkipsPointerWhenProjectsOutsideSyncPaths(t *testing.T) {
 	// no longer synced.
 	machine.syncer.cfg.SyncPaths = []string{"CLAUDE.md"}
 
-	if ids := machine.syncer.ccdSyncedSessionIDs(); ids[testCLISessionID] {
+	if ids := machine.syncer.ccdSyncedSessionIDs(machine.syncer.isPushExcluded); ids[testCLISessionID] {
 		t.Fatalf("cliSessionId counted as synced despite projects/ being outside sync_paths: %v", ids)
 	}
 
@@ -660,6 +660,60 @@ func TestCCDPullSkipsPointerWithoutSyncedTranscript(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(ccdPuller, "install-bbb", testOrg, "local_abc.json")); err == nil {
 		t.Error("pointer without a synced transcript was materialized")
+	}
+}
+
+// Same guarantee as TestCCDPullSkipsPointerWithoutSyncedTranscript, but via
+// PullExclude (the directional list) rather than the shared Exclude: a
+// transcript this machine specifically chooses not to pull must not leave
+// its Desktop pointer materialized either, or this recreates the exact
+// dangling-sidebar-entry bug the synced-transcript filter exists to
+// prevent.
+func TestCCDPullSkipsPointerForPullExcludedTranscript(t *testing.T) {
+	store := newMockStorage()
+	pusher, ccdPusher := newCCDMachine(t, store, "install-aaa")
+	ctx := context.Background()
+
+	writeCCDRecord(t, ccdPusher, "install-aaa", "local_abc.json", ccdRecord("local_abc", "shared", 1000))
+	writeFile(t, pusher.claudeDir, "CLAUDE.md", "# a")
+	if _, err := pusher.syncer.Push(ctx); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	// newCCDMachine already plants a copy of the transcript on this machine
+	// too (same cliSessionID, as in TestCCDPullSkipsPointerWithoutSyncedTranscript) -
+	// PullExclude makes ccdSyncedSessionIDs treat it as untracked regardless
+	// of that physical copy, the same way the shared Exclude does there.
+	puller, ccdPuller := newCCDMachine(t, store, "install-bbb")
+	puller.syncer.cfg.PullExclude = []string{"projects/-test-project/**"}
+	if _, err := puller.syncer.Pull(ctx); err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(ccdPuller, "install-bbb", testOrg, "local_abc.json")); err == nil {
+		t.Error("pointer for a pull_exclude'd transcript was materialized")
+	}
+}
+
+// Mirrors TestCCDPullSkipsPointerForPullExcludedTranscript on the push side:
+// a transcript this machine specifically chooses not to push must not have
+// its Desktop pointer pushed either, even though the transcript file still
+// exists locally (push_exclude, unlike the shared Exclude, leaves it on
+// disk - only push itself skips it).
+func TestCCDPushSkipsPointerForPushExcludedTranscript(t *testing.T) {
+	store := newMockStorage()
+	machine, ccdDir := newCCDMachine(t, store, "install-aaa")
+	ctx := context.Background()
+
+	machine.syncer.cfg.PushExclude = []string{"projects/-test-project/**"}
+	writeCCDRecord(t, ccdDir, "install-aaa", "local_abc.json", ccdRecord("local_abc", "orphan", 1000))
+	writeFile(t, machine.claudeDir, "CLAUDE.md", "# a")
+	if _, err := machine.syncer.Push(ctx); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	if _, err := store.Head(ctx, "_ccd-sessions/"+testOrg+"/local_abc.json"); err == nil {
+		t.Error("pointer for a push_exclude'd transcript was pushed")
 	}
 }
 

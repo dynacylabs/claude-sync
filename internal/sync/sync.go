@@ -249,37 +249,39 @@ func (s *Syncer) progress(event ProgressEvent) {
 }
 
 func (s *Syncer) isExcluded(relPath string) bool {
-	// Per-machine debris never syncs, regardless of user excludes. A .lock is
-	// a local process lock — on another machine it is indistinguishable from a
-	// lock genuinely held there. A .conflict.<ts> file is this tool's own local
-	// recovery artifact; uploading it replicates the artifact to every machine,
-	// where each copy can itself be re-detected and spawn further ones.
-	//
-	// relPath is always forward-slash normalized (see GetLocalFiles), so use
-	// path.Base rather than filepath.Base: on Windows the latter is
-	// backslash-aware and wouldn't strip the directory from a '/'-separated
-	// relPath, letting debris slip past this check.
-	base := path.Base(relPath)
-	if base == ".lock" || conflictArtifactRe.MatchString(base) {
-		return true
-	}
-	return s.cfg.IsExcluded(relPath)
+	return isDebris(relPath) || s.cfg.IsExcluded(relPath)
 }
 
-// isPushExcluded reports whether relPath should be skipped by push (Exclude
-// plus this machine's PushExclude). Used by every operation that uploads or
-// reports on what would be uploaded: Push, Status, MigratePaths, and Diff's
-// local-file side.
+// isPushExcluded reports whether relPath should be skipped by push: debris,
+// or Exclude, or this machine's PushExclude. Used by every operation that
+// uploads or reports on what would be uploaded: Push, Status, MigratePaths,
+// and Diff's local-file side.
 func (s *Syncer) isPushExcluded(relPath string) bool {
-	return s.cfg.IsPushExcluded(relPath)
+	return isDebris(relPath) || s.cfg.IsPushExcluded(relPath)
 }
 
-// isPullExcluded reports whether relPath should be skipped by pull (Exclude
-// plus this machine's PullExclude). Used by every operation that downloads
-// or reports on what would be downloaded: Pull, PreviewPull, and
+// isPullExcluded reports whether relPath should be skipped by pull: debris,
+// or Exclude, or this machine's PullExclude. Used by every operation that
+// downloads or reports on what would be downloaded: Pull, PreviewPull, and
 // buildRemoteMap (shared by both, plus Diff's remote-file side).
 func (s *Syncer) isPullExcluded(relPath string) bool {
-	return s.cfg.IsPullExcluded(relPath)
+	return isDebris(relPath) || s.cfg.IsPullExcluded(relPath)
+}
+
+// isDebris reports whether relPath is per-machine debris that never syncs,
+// regardless of user excludes (directional or not). A .lock is a local
+// process lock — on another machine it is indistinguishable from a lock
+// genuinely held there. A .conflict.<ts> file is this tool's own local
+// recovery artifact; uploading it replicates the artifact to every machine,
+// where each copy can itself be re-detected and spawn further ones.
+//
+// relPath is always forward-slash normalized (see GetLocalFiles), so use
+// path.Base rather than filepath.Base: on Windows the latter is
+// backslash-aware and wouldn't strip the directory from a '/'-separated
+// relPath, letting debris slip past this check.
+func isDebris(relPath string) bool {
+	base := path.Base(relPath)
+	return base == ".lock" || conflictArtifactRe.MatchString(base)
 }
 
 // syncPaths returns the set of ~/.claude paths to sync, honoring both the
