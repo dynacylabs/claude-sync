@@ -3401,7 +3401,11 @@ func pathsCmd() *cobra.Command {
 Effective sync = sync_list − exclude_list
 
 Use 'paths add' to include a path, 'paths remove' to exclude it.
-Use 'paths exclude' for sub-path glob filters (e.g., skip node_modules inside plugins/).`,
+Use 'paths exclude' for sub-path glob filters (e.g., skip node_modules inside plugins/).
+
+'paths exclude --push-only' / '--pull-only' add a directional filter instead
+of a both-directions one — e.g. back up a machine-local session (push it)
+without it cluttering other machines (never pull it there).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runPathsList()
 		},
@@ -3434,7 +3438,7 @@ func runPathsList() error {
 		return err
 	}
 
-	mgr := paths.NewManager(cfg.SyncPaths, cfg.Exclude, config.ClaudeDir(), cfg.Scope)
+	mgr := paths.NewManager(cfg.SyncPaths, cfg.Exclude, cfg.PushExclude, cfg.PullExclude, config.ClaudeDir(), cfg.Scope)
 	status := mgr.Status()
 
 	source := "default"
@@ -3480,8 +3484,22 @@ func runPathsList() error {
 	}
 
 	if len(status.Excludes) > 0 {
-		fmt.Printf("\n%sExclude Filters%s:\n", colorBold, colorReset)
+		fmt.Printf("\n%sExclude Filters%s (both push and pull):\n", colorBold, colorReset)
 		for _, e := range status.Excludes {
+			fmt.Printf("  %s-%s %s\n", colorYellow, colorReset, e)
+		}
+	}
+
+	if len(status.PushExcludes) > 0 {
+		fmt.Printf("\n%sPush-only Exclude Filters%s (still pulled):\n", colorBold, colorReset)
+		for _, e := range status.PushExcludes {
+			fmt.Printf("  %s-%s %s\n", colorYellow, colorReset, e)
+		}
+	}
+
+	if len(status.PullExcludes) > 0 {
+		fmt.Printf("\n%sPull-only Exclude Filters%s (still pushed):\n", colorBold, colorReset)
+		for _, e := range status.PullExcludes {
 			fmt.Printf("  %s-%s %s\n", colorYellow, colorReset, e)
 		}
 	}
@@ -3505,7 +3523,7 @@ conflicting exclude is automatically removed.`,
 				return err
 			}
 
-			mgr := paths.NewManager(cfg.SyncPaths, cfg.Exclude, config.ClaudeDir(), cfg.Scope)
+			mgr := paths.NewManager(cfg.SyncPaths, cfg.Exclude, cfg.PushExclude, cfg.PullExclude, config.ClaudeDir(), cfg.Scope)
 			result := mgr.Add(args[0])
 
 			if result.Invalid != nil {
@@ -3560,7 +3578,7 @@ Custom paths are simply removed from the list.`,
 				return err
 			}
 
-			mgr := paths.NewManager(cfg.SyncPaths, cfg.Exclude, config.ClaudeDir(), cfg.Scope)
+			mgr := paths.NewManager(cfg.SyncPaths, cfg.Exclude, cfg.PushExclude, cfg.PullExclude, config.ClaudeDir(), cfg.Scope)
 
 			if !mgr.HasPath(args[0]) {
 				fmt.Printf("%s!%s %s is not in the sync list\n", colorYellow, colorReset, args[0])
@@ -3598,7 +3616,8 @@ Custom paths are simply removed from the list.`,
 }
 
 func pathsExcludeCmd() *cobra.Command {
-	return &cobra.Command{
+	var pushOnly, pullOnly bool
+	cmd := &cobra.Command{
 		Use:   "exclude <glob>",
 		Short: "Add a sub-path glob filter",
 		Long: `Add a glob pattern to skip files inside a synced directory.
@@ -3606,16 +3625,40 @@ func pathsExcludeCmd() *cobra.Command {
 Use for filtering within a sync path (e.g., skip node_modules).
 To stop syncing a whole path, use 'paths remove' instead.
 
+By default the filter applies to both push and pull. Use --push-only so
+this machine stops pushing matching paths while still pulling them (e.g.
+to receive a session backed up from elsewhere without re-uploading it from
+here too), or --pull-only so it stops pulling them while still pushing
+them (e.g. to back up a session that's only meant to stay local to the
+machine that created it).
+
 Glob syntax: dir/*, dir/**, **/*.ext`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if pushOnly && pullOnly {
+				return fmt.Errorf("--push-only and --pull-only are mutually exclusive")
+			}
+
 			cfg, err := config.Load()
 			if err != nil {
 				return err
 			}
 
-			mgr := paths.NewManager(cfg.SyncPaths, cfg.Exclude, config.ClaudeDir(), cfg.Scope)
-			result := mgr.AddExclude(args[0])
+			mgr := paths.NewManager(cfg.SyncPaths, cfg.Exclude, cfg.PushExclude, cfg.PullExclude, config.ClaudeDir(), cfg.Scope)
+
+			var result paths.AddExcludeResult
+			var label, listName string
+			switch {
+			case pushOnly:
+				result = mgr.AddPushExclude(args[0])
+				label, listName = "push-only exclude filter", "push-only exclude list"
+			case pullOnly:
+				result = mgr.AddPullExclude(args[0])
+				label, listName = "pull-only exclude filter", "pull-only exclude list"
+			default:
+				result = mgr.AddExclude(args[0])
+				label, listName = "exclude filter", "exclude list"
+			}
 
 			if result.IsSyncPath {
 				fmt.Printf("%s!%s %q is a sync path — use 'paths remove %s' instead\n",
@@ -3624,41 +3667,71 @@ Glob syntax: dir/*, dir/**, **/*.ext`,
 			}
 
 			if result.AlreadyExists {
-				fmt.Printf("%s!%s %s is already in the exclude list\n", colorYellow, colorReset, args[0])
+				fmt.Printf("%s!%s %s is already in the %s\n", colorYellow, colorReset, args[0], listName)
 				return nil
 			}
 
 			cfg.Exclude = mgr.Excludes()
+			cfg.PushExclude = mgr.PushExcludes()
+			cfg.PullExclude = mgr.PullExcludes()
 			if err := config.Save(cfg); err != nil {
 				return err
 			}
 
-			fmt.Printf("%s✓%s Added exclude filter: %s\n", colorGreen, colorReset, args[0])
+			fmt.Printf("%s✓%s Added %s: %s\n", colorGreen, colorReset, label, args[0])
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&pushOnly, "push-only", false, "Only exclude from push (this machine still pulls matching paths)")
+	cmd.Flags().BoolVar(&pullOnly, "pull-only", false, "Only exclude from pull (this machine still pushes matching paths)")
+	return cmd
 }
 
 func pathsUnexcludeCmd() *cobra.Command {
-	return &cobra.Command{
+	var pushOnly, pullOnly bool
+	cmd := &cobra.Command{
 		Use:   "unexclude <glob>",
 		Short: "Remove a sub-path glob filter",
-		Args:  cobra.ExactArgs(1),
+		Long: `Remove a glob pattern from the exclude list.
+
+Pass --push-only or --pull-only to remove it from one of the directional
+lists instead of the general (both-directions) one — match whichever flag
+was used with 'paths exclude' to add it.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if pushOnly && pullOnly {
+				return fmt.Errorf("--push-only and --pull-only are mutually exclusive")
+			}
+
 			cfg, err := config.Load()
 			if err != nil {
 				return err
 			}
 
-			mgr := paths.NewManager(cfg.SyncPaths, cfg.Exclude, config.ClaudeDir(), cfg.Scope)
-			result := mgr.RemoveExclude(args[0])
+			mgr := paths.NewManager(cfg.SyncPaths, cfg.Exclude, cfg.PushExclude, cfg.PullExclude, config.ClaudeDir(), cfg.Scope)
+
+			var result paths.RemoveExcludeResult
+			var listName string
+			switch {
+			case pushOnly:
+				result = mgr.RemovePushExclude(args[0])
+				listName = "push-only exclude list"
+			case pullOnly:
+				result = mgr.RemovePullExclude(args[0])
+				listName = "pull-only exclude list"
+			default:
+				result = mgr.RemoveExclude(args[0])
+				listName = "exclude list"
+			}
 
 			if result.NotFound {
-				fmt.Printf("%s!%s %s not found in exclude list\n", colorYellow, colorReset, args[0])
+				fmt.Printf("%s!%s %s not found in %s\n", colorYellow, colorReset, args[0], listName)
 				return nil
 			}
 
 			cfg.Exclude = mgr.Excludes()
+			cfg.PushExclude = mgr.PushExcludes()
+			cfg.PullExclude = mgr.PullExcludes()
 			if err := config.Save(cfg); err != nil {
 				return err
 			}
@@ -3667,6 +3740,9 @@ func pathsUnexcludeCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&pushOnly, "push-only", false, "Only remove from the push-only exclude list")
+	cmd.Flags().BoolVar(&pullOnly, "pull-only", false, "Only remove from the pull-only exclude list")
+	return cmd
 }
 
 func pathsResetCmd() *cobra.Command {
@@ -3694,6 +3770,8 @@ func pathsResetCmd() *cobra.Command {
 
 			cfg.SyncPaths = nil
 			cfg.Exclude = nil
+			cfg.PushExclude = nil
+			cfg.PullExclude = nil
 			if err := config.Save(cfg); err != nil {
 				return err
 			}
