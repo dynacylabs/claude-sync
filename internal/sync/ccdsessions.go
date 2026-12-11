@@ -188,21 +188,26 @@ func ccdCLISessionID(data []byte) string {
 	return m.CLISessionID
 }
 
-// ccdSyncedSessionIDs returns the transcript basenames (without .jsonl) under
-// ~/.claude/projects that this device actually syncs. A pointer whose
+// ccdSyncedSessionIDs returns the cliSessionIds of every transcript this
+// device actually syncs in the given direction. A pointer whose
 // cliSessionId isn't in this set names a transcript this device doesn't have
 // or has excluded — syncing it would leave a dangling sidebar entry elsewhere
 // that 404s when clicked.
-// ccdSyncedSessionIDs returns the cliSessionIds of every transcript this
-// device actually syncs. It scans via the same effective local-file set
-// regular push/pull uses (syncPaths + isExcluded) rather than walking
-// ~/.claude/projects directly: if a user's sync_paths narrows or omits
-// "projects" entirely, a local transcript under it is never synced, so its
-// Desktop pointer must not be treated as eligible either — that would
-// recreate the dangling sidebar entry this filter exists to prevent.
-func (s *Syncer) ccdSyncedSessionIDs() map[string]bool {
+//
+// It scans via the same effective local-file set regular push/pull uses
+// (syncPaths + an isExcluded check) rather than walking ~/.claude/projects
+// directly: if a user's sync_paths narrows or omits "projects" entirely, a
+// local transcript under it is never synced, so its Desktop pointer must not
+// be treated as eligible either. isExcluded must be the caller's own
+// direction-appropriate check (isPushExcluded for pushCCDSessions,
+// isPullExcluded for pullCCDSessions) — a transcript excluded only in one
+// direction (e.g. push_exclude/pull_exclude, not the shared Exclude list)
+// must not be treated as eligible for that same direction's CCD pointer
+// either, or this reintroduces the exact dangling-pointer problem this
+// filter exists to prevent.
+func (s *Syncer) ccdSyncedSessionIDs(isExcluded func(string) bool) map[string]bool {
 	ids := make(map[string]bool)
-	localFiles, err := GetLocalFiles(s.claudeDir, s.syncPaths(), s.isExcluded)
+	localFiles, err := GetLocalFiles(s.claudeDir, s.syncPaths(), isExcluded)
 	if err != nil {
 		return ids
 	}
@@ -499,7 +504,7 @@ func (s *Syncer) pushCCDSessions(ctx context.Context, result *SyncResult) {
 		result.Errors = append(result.Errors, fmt.Errorf("ccd sessions: %w", err))
 		return
 	}
-	syncedIDs := s.ccdSyncedSessionIDs()
+	syncedIDs := s.ccdSyncedSessionIDs(s.isPushExcluded)
 
 	for key, path := range records {
 		raw, err := os.ReadFile(path)
@@ -586,7 +591,7 @@ func (s *Syncer) pullCCDSessions(ctx context.Context, result *SyncResult) {
 		result.Errors = append(result.Errors, fmt.Errorf("ccd sessions: %w", err))
 		return
 	}
-	syncedIDs := s.ccdSyncedSessionIDs()
+	syncedIDs := s.ccdSyncedSessionIDs(s.isPullExcluded)
 
 	// Fail closed rather than treat a listing failure as "no tombstones":
 	// otherwise a transient error here would let this pull re-materialize
