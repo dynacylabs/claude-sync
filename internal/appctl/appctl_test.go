@@ -407,14 +407,45 @@ func windowsProcLine(pid, path string) string {
 
 func TestStopWindows_NotRunning(t *testing.T) {
 	f := newFakeRunner()
-	f.queue("powershell", []byte(""), nil)
+	f.queue("powershell", []byte(""), nil)         // windowsDesktopProcesses: nothing running
+	f.queue("powershell", nil, fmt.Errorf("none")) // discoverWindowsInstallPath: no package found either
 
 	h, err := stopWindows(f.run, noSleep, "Claude")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if h.running {
-		t.Fatalf("expected running=false")
+		t.Fatalf("expected running=false when nothing was running and no install path could be discovered")
+	}
+	if f.countCalls("taskkill") != 0 {
+		t.Fatalf("should not attempt taskkill when Desktop isn't running")
+	}
+}
+
+// TestStopWindows_NotRunningDiscoversInstallPath guards the actual fix: a
+// user confirmed live that when nothing was running before
+// --restart-desktop, nothing started afterward either. That's Start's
+// documented no-op for a Handle with running=false - by design, since
+// there's no live process to capture a relaunch path from - but
+// --restart-desktop is meant to guarantee Desktop is running once the sync
+// finishes regardless of whether it was before. When nothing's running,
+// Stop must still look up a launch target (the installed exe path, from
+// the app's own Appx package registration) instead of giving up.
+func TestStopWindows_NotRunningDiscoversInstallPath(t *testing.T) {
+	f := newFakeRunner()
+	exe := `C:\Program Files\WindowsApps\Claude_19.9903.1.0_x64__pzs8sxrjxfjjc\app\claude.exe`
+	f.queue("powershell", []byte(""), nil)       // windowsDesktopProcesses: nothing running
+	f.queue("powershell", []byte(exe+"\n"), nil) // discoverWindowsInstallPath
+
+	h, err := stopWindows(f.run, noSleep, "Claude")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !h.running {
+		t.Fatalf("expected running=true so Start actually launches Desktop")
+	}
+	if h.exePath != exe {
+		t.Fatalf("exePath = %q, want the discovered install path %q", h.exePath, exe)
 	}
 	if f.countCalls("taskkill") != 0 {
 		t.Fatalf("should not attempt taskkill when Desktop isn't running")
@@ -524,6 +555,31 @@ func TestStartWindows(t *testing.T) {
 	script := decodedPowerShellScript(t, f.calls[0].args)
 	if !strings.Contains(script, "Start-Process") || !strings.Contains(script, h.exePath) {
 		t.Fatalf("unexpected powershell script: %q", script)
+	}
+}
+
+// TestDiscoverWindowsInstallPath_SearchesInstallLocationForExe guards the
+// discovery logic's actual PowerShell script: it must resolve the package
+// by exact name via Get-AppxPackage (verified live: unlike Get-StartApps,
+// -Name 'Cl' alone matched nothing, so no extra exact-match filtering is
+// needed here) and then search its InstallLocation for name.exe rather
+// than assuming a fixed subdirectory, since that internal layout could
+// change between versions.
+func TestDiscoverWindowsInstallPath_SearchesInstallLocationForExe(t *testing.T) {
+	f := newFakeRunner()
+	exe := `C:\Program Files\WindowsApps\Claude_19.9903.1.0_x64__pzs8sxrjxfjjc\app\claude.exe`
+	f.queue("powershell", []byte(exe+"\n"), nil)
+
+	got, err := discoverWindowsInstallPath(f.run, "Claude")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != exe {
+		t.Fatalf("got %q, want %q", got, exe)
+	}
+	script := decodedPowerShellScript(t, f.calls[0].args)
+	if !strings.Contains(script, "Get-AppxPackage") || !strings.Contains(script, "InstallLocation") || !strings.Contains(script, "Claude.exe") {
+		t.Fatalf("script must resolve the package then search its InstallLocation for the exe: %q", script)
 	}
 }
 
@@ -866,7 +922,7 @@ func TestStopLinux_PreservesHandleWhenVerificationFails(t *testing.T) {
 
 func TestStartLinux_NoExePath(t *testing.T) {
 	h := &Handle{running: true, processName: "claude-desktop"}
-	if err := startLinux(nil, h); err == nil {
+	if err := startLinux(nil, nil, nil, h); err == nil {
 		t.Fatalf("expected an error when no exe path was captured")
 	}
 }
@@ -881,8 +937,9 @@ func TestStartLinux(t *testing.T) {
 		}
 		return nil
 	}
+	noDesktopFile := func(string) (string, error) { return "", fmt.Errorf("not found") }
 
-	if err := startLinux(launch, h); err != nil {
+	if err := startLinux(nil, launch, noDesktopFile, h); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if launched != h.exePath {
@@ -895,7 +952,8 @@ func TestStartLinux(t *testing.T) {
 // claude-sync's own environment failed instantly (missing DISPLAY, missing
 // the sandbox flags the app's launcher script builds dynamically), even
 // though the kill itself succeeded. Start must replay what Stop captured
-// from the live process, not launch bare.
+// from the live process, not launch bare - this is the fallback used when
+// no .desktop entry is found for processName.
 func TestStartLinux_ReplaysCapturedArgsAndEnv(t *testing.T) {
 	h := &Handle{
 		running:     true,
@@ -910,8 +968,9 @@ func TestStartLinux_ReplaysCapturedArgsAndEnv(t *testing.T) {
 		gotPath, gotArgs, gotEnv = path, args, env
 		return nil
 	}
+	noDesktopFile := func(string) (string, error) { return "", fmt.Errorf("not found") }
 
-	if err := startLinux(launch, h); err != nil {
+	if err := startLinux(nil, launch, noDesktopFile, h); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if gotPath != h.exePath {
@@ -922,6 +981,119 @@ func TestStartLinux_ReplaysCapturedArgsAndEnv(t *testing.T) {
 	}
 	if strings.Join(gotEnv, ",") != "DISPLAY=:1,HOME=/home/user" {
 		t.Fatalf("env = %v, want the captured env replayed exactly", gotEnv)
+	}
+}
+
+// TestStartLinux_PrefersDesktopFileOverBareBinary guards the actual fix:
+// on a real jumpbox, replaying the captured args/env above still wasn't
+// enough - claude-desktop-unofficial's installed launcher wrapper does a
+// display check, env setup, logging, AND clears a stale single-instance
+// lock file before finally exec'ing the bare binary Stop's readlink
+// captures, and none of that survives being replayed as plain args/env (a
+// fresh process can find the not-yet-cleared lock and exit immediately,
+// assuming another instance is already running). A .desktop entry whose
+// Exec= command matches processName is the signal that a proper launcher
+// exists; gio launch must be preferred over replaying the bare binary.
+func TestStartLinux_PrefersDesktopFileOverBareBinary(t *testing.T) {
+	h := &Handle{
+		running:     true,
+		processName: "claude-desktop",
+		exePath:     "/usr/lib/claude-desktop-unofficial/claude-desktop",
+		args:        []string{"--no-sandbox"},
+		env:         []string{"DISPLAY=:1"},
+	}
+	desktopFile := "/home/user/.local/share/applications/claude-desktop-safe.desktop"
+	lookup := func(name string) (string, error) {
+		if name != h.processName {
+			t.Fatalf("looked up %q, want %q", name, h.processName)
+		}
+		return desktopFile, nil
+	}
+	f := newFakeRunner()
+	launch := func(path string, args []string, env []string) error {
+		t.Fatalf("should not fall back to the bare binary when a .desktop entry was found")
+		return nil
+	}
+
+	if err := startLinux(f.run, launch, lookup, h); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(f.calls) != 1 || f.calls[0].name != "gio" {
+		t.Fatalf("expected a single 'gio' call, got %v", f.calls)
+	}
+	if strings.Join(f.calls[0].args, " ") != "launch "+desktopFile {
+		t.Fatalf("args = %v, want ['launch' %q]", f.calls[0].args, desktopFile)
+	}
+}
+
+// TestStartLinux_FallsBackWhenGioLaunchFails guards the fallback path: if
+// gio launch itself fails to even run (e.g. gio isn't installed), Start
+// must still try the old bare-binary-with-captured-state path rather than
+// giving up and leaving the user without their app.
+func TestStartLinux_FallsBackWhenGioLaunchFails(t *testing.T) {
+	h := &Handle{
+		running:     true,
+		processName: "claude-desktop",
+		exePath:     "/usr/lib/claude-desktop-unofficial/claude-desktop",
+		args:        []string{"--no-sandbox"},
+	}
+	lookup := func(string) (string, error) {
+		return "/home/user/.local/share/applications/claude-desktop-safe.desktop", nil
+	}
+	f := newFakeRunner()
+	f.queue("gio", nil, fmt.Errorf("gio: command not found"))
+	var launchedPath string
+	launch := func(path string, args []string, env []string) error {
+		launchedPath = path
+		return nil
+	}
+
+	if err := startLinux(f.run, launch, lookup, h); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if launchedPath != h.exePath {
+		t.Fatalf("launchedPath = %q, want fallback to %q", launchedPath, h.exePath)
+	}
+}
+
+// TestDesktopFileExecMatches guards the matching rule discovery relies on:
+// an exact identity between a .desktop entry's Exec= command and
+// processName, ignoring the desktop entry spec's trailing field codes
+// (%u, %U, etc.) - not a filename or substring match, since a user's own
+// customized launcher (e.g. a "-safe" wrapper variant, verified live on
+// jumpbox) is very often named differently from the .desktop file itself.
+func TestDesktopFileExecMatches(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		proc    string
+		want    bool
+	}{
+		{
+			name:    "matches with trailing field code",
+			content: "[Desktop Entry]\nName=Claude Desktop\nExec=/home/user/.local/bin/claude-desktop %U\n",
+			proc:    "claude-desktop",
+			want:    true,
+		},
+		{
+			name:    "does not match a differently-named command",
+			content: "[Desktop Entry]\nExec=/usr/bin/claude-desktop-unofficial %u\n",
+			proc:    "claude-desktop",
+			want:    false,
+		},
+		{
+			name:    "no Exec line at all",
+			content: "[Desktop Entry]\nName=Something Else\n",
+			proc:    "claude-desktop",
+			want:    false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := desktopFileExecMatches(tc.content, tc.proc); got != tc.want {
+				t.Fatalf("desktopFileExecMatches(%q, %q) = %v, want %v", tc.content, tc.proc, got, tc.want)
+			}
+		})
 	}
 }
 
