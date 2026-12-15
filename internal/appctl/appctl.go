@@ -55,6 +55,19 @@ type Launcher func(path string, args []string, env []string) error
 // instead of depending on the test machine's real filesystem.
 type DesktopFileLookup func(processName string) (string, error)
 
+// GioLauncher runs `gio launch <desktopFile>` with env as its environment
+// (nil inherits claude-sync's own), waiting only for gio's own exit - never
+// for output pipe closure. CommandRunner's CombinedOutput creates a pipe
+// for stdout/stderr and its Wait doesn't return until that pipe sees EOF;
+// a .desktop entry gio doesn't D-Bus-activate is instead launched as gio's
+// direct child, which inherits those same pipes unless explicitly given
+// its own - so as long as that child (the GUI app itself) keeps running,
+// the write end never closes and push/pull would hang until the user
+// closes Desktop. env matters for the same reason Launcher's does: from a
+// plain SSH session, gio (and whatever it launches) would otherwise get
+// claude-sync's own environment instead of the graphical session's.
+type GioLauncher func(desktopFile string, env []string) error
+
 // TimeoutRunner is CommandRunner's bounded counterpart: it kills the command
 // if it hasn't finished within timeout instead of waiting indefinitely.
 // Used for the one external call (macOS's osascript "quit" Apple Event)
@@ -79,6 +92,18 @@ func realLauncher(path string, args []string, env []string) error {
 		cmd.Env = env
 	}
 	return cmd.Start()
+}
+
+func realGioLauncher(desktopFile string, env []string) error {
+	cmd := exec.Command("gio", "launch", desktopFile)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	// Stdout/Stderr deliberately left nil: Go then discards them without
+	// creating a pipe, so Wait blocks only on gio's own exit - never on a
+	// descendant (the launched GUI app, for as long as it stays open)
+	// holding an inherited pipe's write end open.
+	return cmd.Run()
 }
 
 // realDesktopFileLookup searches standard XDG application directories -
@@ -134,13 +159,44 @@ func desktopFileExecMatches(content, processName string) bool {
 		if !ok {
 			continue
 		}
-		fields := strings.Fields(rest)
-		if len(fields) == 0 {
+		cmd := parseExecToken(rest)
+		if cmd == "" {
 			return false
 		}
-		return filepath.Base(fields[0]) == processName
+		return filepath.Base(cmd) == processName
 	}
 	return false
+}
+
+// parseExecToken returns the first (command) token of a .desktop entry's
+// Exec= value, applying enough of the desktop entry specification's
+// quoting rules to handle it correctly: split on whitespace only outside
+// double quotes, and within quotes, un-escape \", \\, \` and \$ - the
+// escapes the spec defines there. A plain strings.Fields split instead
+// keeps the quote characters as part of the token (so Exec="/path" %U
+// basenames as `path"`, never matching) and splits a quoted path
+// containing spaces into multiple wrong tokens.
+func parseExecToken(execValue string) string {
+	execValue = strings.TrimSpace(execValue)
+	var token strings.Builder
+	inQuotes := false
+	for i := 0; i < len(execValue); i++ {
+		c := execValue[i]
+		switch {
+		case inQuotes && c == '\\' && i+1 < len(execValue) && strings.ContainsAny(string(execValue[i+1]), `"\`+"`"+`$`):
+			token.WriteByte(execValue[i+1])
+			i++
+		case c == '"':
+			inQuotes = !inQuotes
+		case !inQuotes && (c == ' ' || c == '\t'):
+			if token.Len() > 0 {
+				return token.String()
+			}
+		default:
+			token.WriteByte(c)
+		}
+	}
+	return token.String()
 }
 
 // runPowerShell runs script via powershell's -EncodedCommand instead of
@@ -222,7 +278,7 @@ func (h *Handle) Start() error {
 	if h == nil || !h.running {
 		return nil
 	}
-	return start(realRunner, realLauncher, realDesktopFileLookup, h)
+	return start(realRunner, realLauncher, realGioLauncher, realDesktopFileLookup, h)
 }
 
 func sleepReal(d time.Duration) { time.Sleep(d) }
@@ -242,14 +298,14 @@ func stop(run CommandRunner, runBounded TimeoutRunner, sleep func(time.Duration)
 	}
 }
 
-func start(run CommandRunner, launch Launcher, lookupDesktopFile DesktopFileLookup, h *Handle) error {
+func start(run CommandRunner, launch Launcher, gioLaunch GioLauncher, lookupDesktopFile DesktopFileLookup, h *Handle) error {
 	switch runtime.GOOS {
 	case "darwin":
 		return startDarwin(run, h)
 	case "windows":
 		return startWindows(run, h)
 	default:
-		return startLinux(run, launch, lookupDesktopFile, h)
+		return startLinux(gioLaunch, launch, lookupDesktopFile, h)
 	}
 }
 
@@ -706,7 +762,7 @@ func stopLinux(run CommandRunner, sleep func(time.Duration), name string) (*Hand
 	return handle, nil
 }
 
-func startLinux(run CommandRunner, launch Launcher, lookupDesktopFile DesktopFileLookup, h *Handle) error {
+func startLinux(gioLaunch GioLauncher, launch Launcher, lookupDesktopFile DesktopFileLookup, h *Handle) error {
 	if h.exePath == "" {
 		return fmt.Errorf("no executable path captured for %s, cannot relaunch", h.processName)
 	}
@@ -725,9 +781,14 @@ func startLinux(run CommandRunner, launch Launcher, lookupDesktopFile DesktopFil
 	// desktop environment's own app menu; gio launch activates it exactly
 	// the way that desktop environment would, redoing all of that setup
 	// from scratch rather than replaying state that may already be stale.
-	if lookupDesktopFile != nil {
+	// h.env is passed through for the same reason Launcher's own env
+	// param is below: from a plain SSH session, gio - and whatever it
+	// launches, if it isn't D-Bus-activatable and so runs as gio's direct
+	// child - would otherwise get claude-sync's own environment instead
+	// of the graphical session's.
+	if gioLaunch != nil && lookupDesktopFile != nil {
 		if desktopFile, err := lookupDesktopFile(h.processName); err == nil && desktopFile != "" {
-			if _, err := run("gio", "launch", desktopFile); err == nil {
+			if err := gioLaunch(desktopFile, h.env); err == nil {
 				return nil
 			}
 		}

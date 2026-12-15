@@ -1009,20 +1009,30 @@ func TestStartLinux_PrefersDesktopFileOverBareBinary(t *testing.T) {
 		}
 		return desktopFile, nil
 	}
-	f := newFakeRunner()
+	var gotFile string
+	var gotEnv []string
+	gioLaunch := func(file string, env []string) error {
+		gotFile, gotEnv = file, env
+		return nil
+	}
 	launch := func(path string, args []string, env []string) error {
 		t.Fatalf("should not fall back to the bare binary when a .desktop entry was found")
 		return nil
 	}
 
-	if err := startLinux(f.run, launch, lookup, h); err != nil {
+	if err := startLinux(gioLaunch, launch, lookup, h); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(f.calls) != 1 || f.calls[0].name != "gio" {
-		t.Fatalf("expected a single 'gio' call, got %v", f.calls)
+	if gotFile != desktopFile {
+		t.Fatalf("launched %q, want %q", gotFile, desktopFile)
 	}
-	if strings.Join(f.calls[0].args, " ") != "launch "+desktopFile {
-		t.Fatalf("args = %v, want ['launch' %q]", f.calls[0].args, desktopFile)
+	// Review feedback (PR #103): gio launch was ignoring h.env entirely,
+	// inheriting claude-sync's own environment instead - from a plain SSH
+	// session (no DISPLAY/WAYLAND_DISPLAY/graphical session vars), gio (or
+	// whatever it launches directly, if not D-Bus-activatable) could fail
+	// silently even though gio itself reports success.
+	if strings.Join(gotEnv, ",") != "DISPLAY=:1" {
+		t.Fatalf("env = %v, want the captured env passed through", gotEnv)
 	}
 }
 
@@ -1040,15 +1050,14 @@ func TestStartLinux_FallsBackWhenGioLaunchFails(t *testing.T) {
 	lookup := func(string) (string, error) {
 		return "/home/user/.local/share/applications/claude-desktop-safe.desktop", nil
 	}
-	f := newFakeRunner()
-	f.queue("gio", nil, fmt.Errorf("gio: command not found"))
+	gioLaunch := func(string, []string) error { return fmt.Errorf("gio: command not found") }
 	var launchedPath string
 	launch := func(path string, args []string, env []string) error {
 		launchedPath = path
 		return nil
 	}
 
-	if err := startLinux(f.run, launch, lookup, h); err != nil {
+	if err := startLinux(gioLaunch, launch, lookup, h); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if launchedPath != h.exePath {
@@ -1086,6 +1095,23 @@ func TestDesktopFileExecMatches(t *testing.T) {
 			content: "[Desktop Entry]\nName=Something Else\n",
 			proc:    "claude-desktop",
 			want:    false,
+		},
+		// Review feedback (PR #103): a quoted executable - needed by the
+		// desktop entry spec whenever the path contains a space, and legal
+		// even when it doesn't - must still match. strings.Fields alone
+		// keeps the quote characters as part of the token, so the
+		// basename becomes `claude-desktop"` and this never matched.
+		{
+			name:    "quoted executable with no spaces",
+			content: `Exec="/usr/bin/claude-desktop" %U`,
+			proc:    "claude-desktop",
+			want:    true,
+		},
+		{
+			name:    "quoted executable containing a space",
+			content: `Exec="/opt/My App/claude-desktop" %U`,
+			proc:    "claude-desktop",
+			want:    true,
 		},
 	}
 	for _, tc := range cases {
