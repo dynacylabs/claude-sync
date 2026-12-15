@@ -363,11 +363,30 @@ func (s *SyncState) DetectChanges(claudeDir string, syncPaths []string, excludeF
 	}
 	s.mu.Unlock()
 
+	// Same resolution GetLocalFiles above uses: only the first exclude
+	// function (if any) applies.
+	var isExcluded func(string) bool
+	if len(excludeFn) > 0 && excludeFn[0] != nil {
+		isExcluded = excludeFn[0]
+	}
+
 	for _, relPath := range knownPaths {
 		// Desktop session records are tracked in state but live outside
 		// claudeDir — they are never local files here, and their bucket copies
 		// must never be deleted (the registry only grows, like history).
 		if strings.HasPrefix(relPath, CCDSessionsPrefix) {
+			continue
+		}
+		// A path tracked in state that's now excluded (e.g. newly covered
+		// by push_exclude) is absent from localFiles because
+		// GetLocalFiles filtered it out, not because it was deleted from
+		// disk - treating that as a deletion would push a DeleteBatch for
+		// it, destroying the remote copy that push-only exclusion is
+		// documented to leave available for pulls elsewhere. Leave its
+		// remote object and state entry untouched either way; if it was
+		// genuinely deleted from disk too, that will be detected and
+		// handled once it's no longer excluded.
+		if isExcluded != nil && isExcluded(relPath) {
 			continue
 		}
 		if _, exists := localFiles[relPath]; !exists {
