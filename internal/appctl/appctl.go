@@ -49,6 +49,12 @@ type CommandRunner func(name string, args ...string) ([]byte, error)
 // (e.g. a plain, non-graphical SSH session).
 type Launcher func(path string, args []string, env []string) error
 
+// DesktopFileLookup resolves processName to the path of an installed XDG
+// .desktop entry that launches it, or an error if none was found. Tests
+// stub this to make the "a desktop entry was found" branch deterministic
+// instead of depending on the test machine's real filesystem.
+type DesktopFileLookup func(processName string) (string, error)
+
 // TimeoutRunner is CommandRunner's bounded counterpart: it kills the command
 // if it hasn't finished within timeout instead of waiting indefinitely.
 // Used for the one external call (macOS's osascript "quit" Apple Event)
@@ -73,6 +79,68 @@ func realLauncher(path string, args []string, env []string) error {
 		cmd.Env = env
 	}
 	return cmd.Start()
+}
+
+// realDesktopFileLookup searches standard XDG application directories -
+// $HOME/.local/share/applications before the system-wide
+// /usr/share/applications, so a user's own customized entry is found
+// ahead of an unrelated system one - for a .desktop file whose Exec=
+// command is literally named processName. That's how a desktop
+// environment itself would resolve "the launcher for this app": by exact
+// identity with the command name, not a filename guess, which is what
+// correctly finds a user's differently-named wrapper variant (e.g. a
+// "-safe" launcher some installs add for a sandboxed/container
+// environment) instead of a similarly-but-differently-named unrelated
+// package's entry.
+func realDesktopFileLookup(processName string) (string, error) {
+	var dirs []string
+	if home, err := os.UserHomeDir(); err == nil {
+		dirs = append(dirs, filepath.Join(home, ".local", "share", "applications"))
+	}
+	dirs = append(dirs, "/usr/share/applications")
+
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".desktop") {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			content, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			if desktopFileExecMatches(string(content), processName) {
+				return path, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no .desktop entry found whose Exec= command is named %s", processName)
+}
+
+// desktopFileExecMatches reports whether a .desktop file's Exec= line
+// names processName as its command, ignoring any trailing field codes
+// (%u, %U, %f, %F, etc.) the desktop entry spec adds for the caller to
+// substitute. Only the first Exec= line is considered - a .desktop file
+// has at most one in its [Desktop Entry] group, which is always the
+// group a well-formed file starts with.
+func desktopFileExecMatches(content, processName string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		rest, ok := strings.CutPrefix(line, "Exec=")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			return false
+		}
+		return filepath.Base(fields[0]) == processName
+	}
+	return false
 }
 
 // runPowerShell runs script via powershell's -EncodedCommand instead of
@@ -129,7 +197,8 @@ var maxPolls = int(gracePeriod / pollInterval)
 
 // Handle identifies a Claude Desktop instance Stop just shut down, so Start
 // can bring back the same instance. A Handle for which Desktop was never
-// running makes Start a no-op.
+// running, and for which Stop couldn't discover an install path any other
+// way, makes Start a no-op.
 type Handle struct {
 	running     bool
 	processName string
@@ -153,7 +222,7 @@ func (h *Handle) Start() error {
 	if h == nil || !h.running {
 		return nil
 	}
-	return start(realRunner, realLauncher, h)
+	return start(realRunner, realLauncher, realDesktopFileLookup, h)
 }
 
 func sleepReal(d time.Duration) { time.Sleep(d) }
@@ -173,14 +242,14 @@ func stop(run CommandRunner, runBounded TimeoutRunner, sleep func(time.Duration)
 	}
 }
 
-func start(run CommandRunner, launch Launcher, h *Handle) error {
+func start(run CommandRunner, launch Launcher, lookupDesktopFile DesktopFileLookup, h *Handle) error {
 	switch runtime.GOOS {
 	case "darwin":
 		return startDarwin(run, h)
 	case "windows":
 		return startWindows(run, h)
 	default:
-		return startLinux(launch, h)
+		return startLinux(run, launch, lookupDesktopFile, h)
 	}
 }
 
@@ -371,6 +440,17 @@ func stopWindows(run CommandRunner, sleep func(time.Duration), name string) (*Ha
 		return nil, err
 	}
 	if len(procs) == 0 {
+		// Nothing to stop, but --restart-desktop must still guarantee
+		// Desktop is running once the sync finishes, regardless of
+		// whether it was running before - there's just no live process
+		// here to capture a relaunch path from. Look up its installed exe
+		// path instead, purely from the app's own package registration,
+		// independent of whether anything's currently running - the exact
+		// same Start-Process -FilePath mechanism below then relaunches it
+		// exactly as it would a path captured from a live process.
+		if exePath, err := discoverWindowsInstallPath(run, name); err == nil && exePath != "" {
+			return &Handle{running: true, processName: name, exePath: exePath}, nil
+		}
 		return &Handle{running: false}, nil
 	}
 	exePath := procs[0].path
@@ -437,6 +517,31 @@ func startWindows(run CommandRunner, h *Handle) error {
 	psCmd := fmt.Sprintf("Start-Process -FilePath '%s'", strings.ReplaceAll(h.exePath, "'", "''"))
 	_, err := runPowerShell(run, psCmd)
 	return err
+}
+
+// discoverWindowsInstallPath looks up name's installed exe path from its
+// Appx/MSIX package registration, used when it isn't currently running and
+// so has no live process to capture a relaunch path from. Get-AppxPackage's
+// own -Name match is exact unless the caller includes a wildcard (verified
+// live: -Name 'Cl' matched nothing, -Name 'Claude' matched exactly one),
+// unlike Get-StartApps' substring match, so no extra exact-match filtering
+// is needed here. The package's InstallLocation is searched recursively for
+// name.exe rather than assuming a fixed subdirectory, since that layout is
+// an internal packaging detail that could change between versions.
+func discoverWindowsInstallPath(run CommandRunner, name string) (string, error) {
+	escaped := strings.ReplaceAll(name, "'", "''")
+	psCmd := fmt.Sprintf(`
+$pkg = Get-AppxPackage -Name '%s'
+if (-not $pkg) { throw "no installed Appx package found for %s" }
+$exe = Get-ChildItem -Path $pkg.InstallLocation -Recurse -Filter '%s.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $exe) { throw "no %s.exe found under the installed package" }
+$exe.FullName
+`, escaped, escaped, escaped, escaped)
+	out, err := runPowerShell(run, psCmd)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // windowsProcess identifies one running Desktop process.
@@ -601,10 +706,33 @@ func stopLinux(run CommandRunner, sleep func(time.Duration), name string) (*Hand
 	return handle, nil
 }
 
-func startLinux(launch Launcher, h *Handle) error {
+func startLinux(run CommandRunner, launch Launcher, lookupDesktopFile DesktopFileLookup, h *Handle) error {
 	if h.exePath == "" {
 		return fmt.Errorf("no executable path captured for %s, cannot relaunch", h.processName)
 	}
+
+	// h.exePath comes from readlink -f /proc/<pid>/exe, which resolves
+	// through any launcher wrapper script straight to the final binary
+	// actually running - skipping whatever setup that wrapper does before
+	// it execs that binary (verified live: claude-desktop-unofficial's own
+	// wrapper does a display check, env setup, logging, AND cleans up a
+	// stale single-instance lock file before relaunching - without that
+	// last step, the fresh process can find the old, not-yet-cleared lock
+	// and exit immediately assuming another instance is already running,
+	// silently, since nothing captures the relaunched process's output).
+	// A .desktop entry whose Exec= command is exactly processName is the
+	// same wrapper a user would normally launch by name or from their
+	// desktop environment's own app menu; gio launch activates it exactly
+	// the way that desktop environment would, redoing all of that setup
+	// from scratch rather than replaying state that may already be stale.
+	if lookupDesktopFile != nil {
+		if desktopFile, err := lookupDesktopFile(h.processName); err == nil && desktopFile != "" {
+			if _, err := run("gio", "launch", desktopFile); err == nil {
+				return nil
+			}
+		}
+	}
+
 	return launch(h.exePath, h.args, h.env)
 }
 
