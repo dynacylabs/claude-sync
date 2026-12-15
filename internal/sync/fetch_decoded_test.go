@@ -3,6 +3,8 @@ package sync
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tawanorg/claude-sync/internal/storage"
 )
 
 // decryptAndDecompress streams decrypt -> (optional) decompress instead of
@@ -192,5 +196,115 @@ func TestUploadFileHashesBytesActuallyUploadedNotRacedDiskContent(t *testing.T) 
 	}
 	if st.Hash == onDiskHash {
 		t.Error("state hash should not match the raced-onto-disk content, or the next push would wrongly skip the appended bytes")
+	}
+}
+
+// semObservingStorage wraps a Storage and records the largeObjectSem
+// occupancy (0 or 1) observed during each Download call, so a test can
+// assert a remote fetch was actually gated through withLargeObjectLimit
+// rather than running unbounded outside the pull loop's own gating.
+type semObservingStorage struct {
+	storage.Storage
+	mu       sync.Mutex
+	observed []int
+}
+
+func (s *semObservingStorage) Download(ctx context.Context, key string) (io.ReadCloser, error) {
+	s.mu.Lock()
+	s.observed = append(s.observed, len(largeObjectSem))
+	s.mu.Unlock()
+	return s.Storage.Download(ctx, key)
+}
+
+// randomBytes returns n bytes with enough entropy that gzip can't shrink
+// them away to nothing, so the mock's stored (Head) size stays
+// representative of a real compressed object's size instead of collapsing
+// to near-zero the way highly repetitive content would.
+func randomBytes(t *testing.T, n int) []byte {
+	t.Helper()
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	return b
+}
+
+// TestMergeHistoryForPushGatesLargeRemoteFetch guards a real gap (PR #86
+// review): mergeHistoryForPush already Head'd the remote object but
+// discarded the size, fetching the full remote history ungated by
+// largeObjectSem. A highly compressible multi-gigabyte history file could
+// therefore bypass the memory bound entirely and run concurrently with
+// another large upload or pull. head.Size (the compressed/encrypted size)
+// scaled by pullSizeEstimateFactor - the same estimate the pull loop
+// already uses - must gate this fetch the same way.
+func TestMergeHistoryForPushGatesLargeRemoteFetch(t *testing.T) {
+	store := newMockStorage()
+	seeder := newTestMachine(t, store)
+	ctx := context.Background()
+
+	// Random content large enough that even the compressed/encrypted
+	// stored size alone, scaled by pullSizeEstimateFactor, clearly exceeds
+	// largeObjectThreshold - without depending on a precise compression
+	// ratio holding exactly.
+	bigRemote := randomBytes(t, 3*1024*1024)
+	writeFile(t, seeder.claudeDir, HistoryFile, string(bigRemote))
+	if _, err := seeder.syncer.Push(ctx); err != nil {
+		t.Fatalf("seed push: %v", err)
+	}
+
+	machine := newTestMachine(t, store)
+	writeFile(t, machine.claudeDir, HistoryFile, historyLine("local", 1000, "s-local")+"\n")
+	obs := &semObservingStorage{Storage: store}
+	machine.syncer.storage = obs
+
+	if _, err := machine.syncer.Push(ctx); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	if len(obs.observed) == 0 {
+		t.Fatal("expected at least one Download call for the remote history merge fetch")
+	}
+	for _, held := range obs.observed {
+		if held != 1 {
+			t.Errorf("largeObjectSem held = %d during the remote history fetch, want 1 (gated)", held)
+		}
+	}
+}
+
+// TestUploadFileShrinkCheckGatesLargeRemoteFetch guards the other half of
+// the same gap: uploadFile's shrink-detection branch fetches the remote
+// copy of a session transcript to compare against a shrunk local file,
+// also ungated by largeObjectSem. Same fix, same reasoning.
+func TestUploadFileShrinkCheckGatesLargeRemoteFetch(t *testing.T) {
+	store := newMockStorage()
+	seeder := newTestMachine(t, store)
+	ctx := context.Background()
+
+	const relPath = "projects/proj/session.jsonl"
+	bigRemote := randomBytes(t, 3*1024*1024)
+	writeFile(t, seeder.claudeDir, relPath, string(bigRemote))
+	if err := seeder.syncer.uploadFile(ctx, relPath); err != nil {
+		t.Fatalf("seed upload: %v", err)
+	}
+
+	machine := newTestMachine(t, store)
+	// Smaller than the seeded remote, so uploadFile's shrink check fires
+	// and fetches the remote copy to compare against.
+	writeFile(t, machine.claudeDir, relPath, "small")
+	machine.syncer.state.Files[relPath] = &FileState{Hash: "stale", Size: int64(len(bigRemote))}
+	obs := &semObservingStorage{Storage: store}
+	machine.syncer.storage = obs
+
+	if err := machine.syncer.uploadFile(ctx, relPath); err != nil && err != errSkipUpload {
+		t.Fatalf("uploadFile: %v", err)
+	}
+
+	if len(obs.observed) == 0 {
+		t.Fatal("expected at least one Download call for the shrink-check remote fetch")
+	}
+	for _, held := range obs.observed {
+		if held != 1 {
+			t.Errorf("largeObjectSem held = %d during the shrink-check remote fetch, want 1 (gated)", held)
+		}
 	}
 }

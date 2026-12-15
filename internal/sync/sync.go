@@ -671,7 +671,25 @@ func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 	// never turn a push into a hard failure.
 	if isSessionJSONL(relativePath) {
 		if st := s.state.GetFile(relativePath); st != nil && int64(len(data)) < st.Size {
-			if remote, ferr := s.fetchDecoded(ctx, relativePath, s.remoteKey(relativePath)); ferr == nil {
+			remoteKey := s.remoteKey(relativePath)
+			// Sized the same way the pull loop and mergeHistoryForPush gate
+			// a remote object's materialized size (see
+			// pullSizeEstimateFactor): a Head error here just means this
+			// best-effort optimization is skipped, same as a fetch error
+			// below - this guard must never turn a push into a hard
+			// failure. Without this, a highly compressible multi-gigabyte
+			// transcript could bypass largeObjectSem entirely and run
+			// concurrently with another large upload or pull.
+			head, ferr := s.storage.Head(ctx, remoteKey)
+			var remote []byte
+			if ferr == nil {
+				ferr = withLargeObjectLimit(head.Size*pullSizeEstimateFactor, func() error {
+					var fetchErr error
+					remote, fetchErr = s.fetchDecoded(ctx, relativePath, remoteKey)
+					return fetchErr
+				})
+			}
+			if ferr == nil {
 				switch ClassifyPrefix(data, remote) {
 				case PrefixEqual, PrefixRemoteAhead:
 					s.log("Skipping upload of %s: local copy is behind the bucket copy", relativePath)
@@ -807,7 +825,8 @@ func (s *Syncer) decryptAndDecompress(r io.Reader, limit int64) ([]byte, error) 
 // than clobbering entries that could not be merged.
 func (s *Syncer) mergeHistoryForPush(ctx context.Context, relativePath, fullPath string, local []byte) ([]byte, error) {
 	remoteKey := s.remoteKey(relativePath)
-	if _, err := s.storage.Head(ctx, remoteKey); err != nil {
+	head, err := s.storage.Head(ctx, remoteKey)
+	if err != nil {
 		if storage.IsNotFound(err) {
 			// No remote copy yet — nothing to merge.
 			return local, nil
@@ -815,7 +834,18 @@ func (s *Syncer) mergeHistoryForPush(ctx context.Context, relativePath, fullPath
 		return nil, fmt.Errorf("checking remote history before merge: %w", err)
 	}
 
-	remote, err := s.fetchDecoded(ctx, relativePath, remoteKey)
+	// Gated the same way the pull loop gates a remote object's materialized
+	// size (see pullSizeEstimateFactor): head.Size is the encrypted,
+	// gzip-compressed size, not the plaintext size fetchDecoded actually
+	// materializes, so a highly compressible multi-gigabyte history file
+	// could otherwise bypass largeObjectSem entirely and run concurrently
+	// with another large upload or pull.
+	var remote []byte
+	err = withLargeObjectLimit(head.Size*pullSizeEstimateFactor, func() error {
+		var fetchErr error
+		remote, fetchErr = s.fetchDecoded(ctx, relativePath, remoteKey)
+		return fetchErr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("fetching remote history for merge: %w", err)
 	}
